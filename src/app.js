@@ -1208,103 +1208,120 @@ function addGate(o) {
    植被：乔木、灌木
    -------------------------------------------------------------------------- */
 const TREE_PALETTES = {
-  green: ['#4a8a44', '#55954c', '#63a054', '#4d8748', '#6ca85a'],
-  light: ['#79b25e', '#89bd67', '#70a758'],
-  blossom: ['#fdfaf2', '#f7f2e6', '#ffffff', '#f4efe2', '#fbf4e8'],
-  ginkgo: ['#e6bf4e', '#f0cb5e', '#dbb448', '#f6d572'],
-  maple: ['#c25c34', '#d27440', '#b64f2e', '#db8548'],
-  pine: ['#35684a', '#3d7452', '#306045']
+  green: ['#4c7a3e', '#588746', '#63934e', '#4f8042', '#6f9d58'],
+  light: ['#79a45a', '#86b064', '#709a54'],
+  blossom: ['#fbf8ef', '#f3edde', '#ffffff', '#efe8d8', '#f7f2e4'],
+  ginkgo: ['#d9b44b', '#e4c15b', '#cfa945', '#eccd6c'],
+  maple: ['#b95533', '#c9683e', '#a94a2f', '#d27c47'],
+  pine: ['#457453', '#4c7b59', '#3f6d4d']
 };
-const TREE_TRUNK_TINTS = ['#8b6a52', '#7d5c47', '#94755d', '#75594a', '#86634c'];
+const TREE_TRUNK_TINTS = ['#6f5b49', '#655343', '#7a6450', '#5c4c40', '#6a5747'];
 
 let _treeTex = null;
 function getTreeTextures() {
   if (_treeTex) return _treeTex;
-  // 树皮：纵向裂纹 + 节疤 + 苔藓斑
-  const bc = document.createElement('canvas'); bc.width = 128; bc.height = 256;
+  // 树皮：高分辨率纵向裂纹 + 节疤 + 苔藓斑
+  const bc = document.createElement('canvas'); bc.width = 256; bc.height = 512;
   const bx = bc.getContext('2d');
-  const bg = bx.createLinearGradient(0, 0, 128, 0);
-  bg.addColorStop(0, '#d8d1c7'); bg.addColorStop(0.5, '#f0ebe2'); bg.addColorStop(1, '#cdc5ba');
-  bx.fillStyle = bg; bx.fillRect(0, 0, 128, 256);
+  const bg = bx.createLinearGradient(0, 0, 256, 0);
+  bg.addColorStop(0, '#cdc5b9'); bg.addColorStop(0.5, '#e5dfd4'); bg.addColorStop(1, '#c2b9ad');
+  bx.fillStyle = bg; bx.fillRect(0, 0, 256, 512);
   const brnd = seeded(99281);
-  for (let i = 0; i < 95; i++) {
-    const x0 = brnd() * 128, y0 = brnd() * 256, len = 22 + brnd() * 84;
-    bx.strokeStyle = brnd() < 0.55 ? `rgba(48,33,24,${0.16 + brnd() * 0.3})` : `rgba(255,245,228,${0.12 + brnd() * 0.22})`;
-    bx.lineWidth = 1 + brnd() * 2.6;
+  // 纵向树皮沟槽
+  for (let i = 0; i < 70; i++) {
+    const x0 = brnd() * 256, w = 6 + brnd() * 14;
+    const g = bx.createLinearGradient(x0, 0, x0 + w, 0);
+    g.addColorStop(0, 'rgba(255,246,232,0)'); g.addColorStop(0.5, `rgba(255,246,232,${0.05 + brnd() * 0.09})`); g.addColorStop(1, 'rgba(255,246,232,0)');
+    bx.fillStyle = g; bx.fillRect(x0, 0, w, 512);
+  }
+  for (let i = 0; i < 130; i++) {
+    const x0 = brnd() * 256, y0 = brnd() * 512, len = 38 + brnd() * 150;
+    bx.strokeStyle = brnd() < 0.58 ? `rgba(42,29,21,${0.2 + brnd() * 0.34})` : `rgba(255,246,230,${0.13 + brnd() * 0.22})`;
+    bx.lineWidth = 1.2 + brnd() * 4.2;
     bx.beginPath();
     bx.moveTo(x0, y0);
-    bx.bezierCurveTo(x0 + (brnd() - 0.5) * 14, y0 + len * 0.35, x0 + (brnd() - 0.5) * 16, y0 + len * 0.7, x0 + (brnd() - 0.5) * 12, y0 + len);
+    bx.bezierCurveTo(x0 + (brnd() - 0.5) * 26, y0 + len * 0.35, x0 + (brnd() - 0.5) * 30, y0 + len * 0.7, x0 + (brnd() - 0.5) * 22, y0 + len);
     bx.stroke();
   }
-  for (let i = 0; i < 26; i++) {
-    bx.fillStyle = `rgba(40,28,20,${0.12 + brnd() * 0.22})`;
-    bx.beginPath(); bx.ellipse(brnd() * 128, brnd() * 256, 1.5 + brnd() * 3.5, 2.5 + brnd() * 7, 0, 0, TAU); bx.fill();
+  for (let i = 0; i < 38; i++) {
+    bx.fillStyle = `rgba(38,26,19,${0.14 + brnd() * 0.24})`;
+    bx.beginPath(); bx.ellipse(brnd() * 256, brnd() * 512, 2.5 + brnd() * 6, 5 + brnd() * 13, brnd() * TAU, 0, TAU); bx.fill();
   }
-  for (let i = 0; i < 16; i++) {
-    bx.fillStyle = `rgba(118,138,86,${0.1 + brnd() * 0.16})`;
-    bx.beginPath(); bx.ellipse(brnd() * 128, 110 + brnd() * 146, 4 + brnd() * 9, 8 + brnd() * 14, 0, 0, TAU); bx.fill();
+  for (let i = 0; i < 24; i++) {
+    bx.fillStyle = `rgba(108,128,78,${0.1 + brnd() * 0.16})`;
+    bx.beginPath(); bx.ellipse(brnd() * 256, 200 + brnd() * 300, 8 + brnd() * 18, 16 + brnd() * 28, 0, 0, TAU); bx.fill();
   }
   const bark = new THREE.CanvasTexture(bc);
   bark.colorSpace = THREE.SRGBColorSpace; bark.anisotropy = MAX_ANISO;
   bark.wrapS = bark.wrapT = THREE.RepeatWrapping;
+  bark.repeat.set(2, 1);
 
-  // 叶面：细碎叶簇明暗（灰度，与实例颜色相乘），低对比、高频细节
-  const lc = document.createElement('canvas'); lc.width = 256; lc.height = 256;
+  // 叶面：高对比叶簇明暗（灰度，与实例颜色相乘），让近看的实体叶团也有细碎叶感
+  const lc = document.createElement('canvas'); lc.width = 512; lc.height = 512;
   const lx = lc.getContext('2d');
-  lx.fillStyle = '#d8d8d8'; lx.fillRect(0, 0, 256, 256);
+  lx.fillStyle = '#b4b4b4'; lx.fillRect(0, 0, 512, 512);
   const lrnd = seeded(44107);
-  // 大块柔和明暗，增加体积感
-  for (let i = 0; i < 70; i++) {
-    const px = lrnd() * 256, py = lrnd() * 256, r = 18 + lrnd() * 34;
-    lx.fillStyle = lrnd() < 0.5 ? `rgba(255,255,255,${0.04 + lrnd() * 0.05})` : `rgba(40,40,40,${0.04 + lrnd() * 0.06})`;
+  // 深色空隙，拉开团簇层次
+  for (let i = 0; i < 520; i++) {
+    const px = lrnd() * 512, py = lrnd() * 512, r = 6 + lrnd() * 14;
+    lx.fillStyle = `rgba(20,22,16,${0.28 + lrnd() * 0.34})`;
     lx.beginPath(); lx.ellipse(px, py, r, r * (0.5 + lrnd() * 0.5), lrnd() * TAU, 0, TAU); lx.fill();
   }
-  // 细碎叶片
-  for (let i = 0; i < 2300; i++) {
-    const px = lrnd() * 256, py = lrnd() * 256, r = 1.3 + lrnd() * 2.8;
+  // 层层叠叠的叶片
+  for (let i = 0; i < 3600; i++) {
+    const px = lrnd() * 512, py = lrnd() * 512, len = 10 + lrnd() * 16, wid = 4 + lrnd() * 7;
     const v = lrnd();
-    lx.fillStyle = v < 0.42 ? `rgba(255,255,255,${0.12 + lrnd() * 0.26})` : v < 0.78 ? `rgba(150,150,150,${0.1 + lrnd() * 0.2})` : `rgba(58,58,58,${0.1 + lrnd() * 0.22})`;
+    const shade = Math.round(86 + lrnd() * 165);
+    const al = v < 0.22 ? 0.5 + lrnd() * 0.3 : 0.72 + lrnd() * 0.26;
     lx.save(); lx.translate(px, py); lx.rotate(lrnd() * TAU);
-    lx.beginPath(); lx.ellipse(0, 0, r, r * (0.42 + lrnd() * 0.3), 0, 0, TAU); lx.fill(); lx.restore();
+    lx.fillStyle = `rgba(${shade},${shade},${shade},${al})`;
+    lx.beginPath(); lx.ellipse(0, 0, len * 0.5, wid * 0.5, 0, 0, TAU); lx.fill();
+    if (lrnd() < 0.3) {
+      lx.strokeStyle = `rgba(${Math.round(shade * 0.55)},${Math.round(shade * 0.55)},${Math.round(shade * 0.5)},0.55)`;
+      lx.lineWidth = 1; lx.beginPath(); lx.moveTo(-len * 0.4, 0); lx.lineTo(len * 0.4, 0); lx.stroke();
+    }
+    lx.restore();
   }
-  // 叶尖高光
-  for (let i = 0; i < 420; i++) {
-    lx.fillStyle = `rgba(255,255,250,${0.22 + lrnd() * 0.36})`;
-    lx.beginPath(); lx.arc(lrnd() * 256, lrnd() * 256, 0.7 + lrnd() * 1.4, 0, TAU); lx.fill();
+  // 叶尖受光高光
+  for (let i = 0; i < 1100; i++) {
+    const px = lrnd() * 512, py = lrnd() * 512, r = 1.4 + lrnd() * 3.6;
+    lx.fillStyle = `rgba(255,255,244,${0.28 + lrnd() * 0.42})`;
+    lx.save(); lx.translate(px, py); lx.rotate(lrnd() * TAU);
+    lx.beginPath(); lx.ellipse(0, 0, r * 1.6, r * 0.75, 0, 0, TAU); lx.fill(); lx.restore();
   }
   const leaf = new THREE.CanvasTexture(lc);
   leaf.colorSpace = THREE.SRGBColorSpace; leaf.anisotropy = MAX_ANISO;
   leaf.wrapS = leaf.wrapT = THREE.RepeatWrapping;
-  leaf.repeat.set(3, 3);
+  leaf.repeat.set(2, 2);
 
-  // 叶簇卡片贴图：透明底 + 一簇层叠叶片（灰度，乘实例颜色），用于树冠外层的“叶团”卡片
-  const sc = document.createElement('canvas'); sc.width = 256; sc.height = 256;
+  // 叶簇卡片贴图：透明底 + 多层叶片，灰度乘实例颜色，用于树冠外层的“叶团”卡片
+  const sc = document.createElement('canvas'); sc.width = 512; sc.height = 512;
   const sx = sc.getContext('2d');
   const srnd = seeded(71533);
   const drawLeaf = (x0, y0, ang, len, wid, shade, alpha) => {
     sx.save(); sx.translate(x0, y0); sx.rotate(ang);
-    sx.fillStyle = `rgba(${shade},${shade},${Math.round(shade * 0.93)},${alpha})`;
+    sx.fillStyle = `rgba(${shade},${shade},${Math.round(shade * 0.94)},${alpha})`;
     sx.beginPath();
     sx.moveTo(-len * 0.5, 0);
     sx.bezierCurveTo(-len * 0.16, -wid, len * 0.24, -wid * 0.78, len * 0.5, 0);
     sx.bezierCurveTo(len * 0.24, wid * 0.78, -len * 0.16, wid, -len * 0.5, 0);
     sx.fill();
-    sx.strokeStyle = `rgba(${Math.round(shade * 0.7)},${Math.round(shade * 0.7)},${Math.round(shade * 0.64)},0.5)`;
-    sx.lineWidth = 1;
-    sx.beginPath(); sx.moveTo(-len * 0.42, 0); sx.lineTo(len * 0.42, 0); sx.stroke();
+    sx.strokeStyle = `rgba(${Math.round(shade * 0.72)},${Math.round(shade * 0.72)},${Math.round(shade * 0.66)},0.42)`;
+    sx.lineWidth = 1.6;
+    sx.beginPath(); sx.moveTo(-len * 0.4, 0); sx.lineTo(len * 0.4, 0); sx.stroke();
     sx.restore();
   };
-  for (let i = 0; i < 150; i++) {
-    const r = Math.sqrt(srnd()) * 101, a = srnd() * TAU;
-    drawLeaf(128 + Math.cos(a) * r, 128 + Math.sin(a) * r, a + (srnd() - 0.5) * 2.2, 11 + srnd() * 7, 4.5 + srnd() * 2.5, 96 + srnd() * 44, 0.96);
+  for (let i = 0; i < 240; i++) {
+    const r = Math.sqrt(srnd()) * 212, a = srnd() * TAU;
+    drawLeaf(256 + Math.cos(a) * r, 256 + Math.sin(a) * r, a + (srnd() - 0.5) * 2.4, 20 + srnd() * 15, 8 + srnd() * 5.5, 86 + srnd() * 46, 0.95);
   }
-  for (let i = 0; i < 340; i++) {
-    const r = Math.sqrt(srnd()) * 110, a = srnd() * TAU;
-    drawLeaf(128 + Math.cos(a) * r, 128 + Math.sin(a) * r, a + (srnd() - 0.5) * 2.4, 10 + srnd() * 7, 4 + srnd() * 2.6, 170 + srnd() * 82, 1);
+  for (let i = 0; i < 560; i++) {
+    const r = Math.sqrt(srnd()) * 226, a = srnd() * TAU;
+    drawLeaf(256 + Math.cos(a) * r, 256 + Math.sin(a) * r, a + (srnd() - 0.5) * 2.6, 18 + srnd() * 14, 7 + srnd() * 5, 164 + srnd() * 74, 1);
   }
-  for (let i = 0; i < 90; i++) {
-    const r = 40 + srnd() * 68, a = srnd() * TAU;
-    drawLeaf(128 + Math.cos(a) * r, 128 + Math.sin(a) * r, srnd() * TAU, 8 + srnd() * 6, 3.5 + srnd() * 2.2, 222 + srnd() * 32, 1);
+  for (let i = 0; i < 180; i++) {
+    const r = 50 + srnd() * 150, a = srnd() * TAU;
+    drawLeaf(256 + Math.cos(a) * r, 256 + Math.sin(a) * r, srnd() * TAU, 14 + srnd() * 11, 6 + srnd() * 4, 214 + srnd() * 38, 1);
   }
   const spray = new THREE.CanvasTexture(sc);
   spray.colorSpace = THREE.SRGBColorSpace; spray.anisotropy = MAX_ANISO;
@@ -1315,8 +1332,8 @@ function getTreeTextures() {
 }
 
 function makeCrownGeometry() {
-  // 较高细分的球体 + 柔和径向噪声 → 饱满、不规则的树冠团簇；顶点色自带“上亮下暗”的体积感
-  const geo = new THREE.SphereGeometry(1, 11, 8);
+  // 较高细分的球体 + 柔和径向噪声 → 饱满、不规则的叶团；顶点色自带“上亮下暗”的体积感
+  const geo = new THREE.SphereGeometry(1, 14, 10);
   const pos = geo.attributes.position;
   const col = new Float32Array(pos.count * 3);
   const v = new THREE.Vector3(), n = new THREE.Vector3();
@@ -1324,16 +1341,15 @@ function makeCrownGeometry() {
     v.fromBufferAttribute(pos, i);
     n.copy(v).normalize();
     const d = 1
-      + 0.105 * Math.sin(n.x * 3.9 + n.y * 2.7 + 1.3)
-      + 0.075 * Math.cos(n.z * 4.6 - n.y * 2.2 + 0.6)
-      + 0.045 * Math.sin((n.x + n.z) * 7.4 + 2.2);
-    const ys = n.y < 0 ? 1 - 0.1 * (-n.y) : 1 + 0.03 * n.y;
-    const px = v.x * d, py = v.y * d * ys, pz = v.z * d;
-    pos.setXYZ(i, px, py, pz);
-    // 上亮下暗、迎光面略亮：把明暗过渡直接烘进顶点色
+      + 0.1 * Math.sin(n.x * 3.9 + n.y * 2.7 + 1.3)
+      + 0.07 * Math.cos(n.z * 4.6 - n.y * 2.2 + 0.6)
+      + 0.04 * Math.sin((n.x + n.z) * 7.4 + 2.2);
+    const ys = n.y < 0 ? 1 - 0.08 * (-n.y) : 1 + 0.03 * n.y;
+    pos.setXYZ(i, v.x * d, v.y * d * ys, v.z * d);
+    // 上亮下暗，阴影不过重，避免叶团发黑
     const up = Math.max(0, Math.min(1, n.y * 0.5 + 0.5));
-    const shade = 0.74 + 0.34 * up + 0.05 * Math.sin(n.x * 5.2 + n.z * 3.7 + 0.8);
-    col[i * 3] = shade * 1.02; col[i * 3 + 1] = shade * 1.03; col[i * 3 + 2] = shade * 0.96;
+    const shade = 0.84 + 0.22 * up + 0.035 * Math.sin(n.x * 5.2 + n.z * 3.7 + 0.8);
+    col[i * 3] = shade * 1.01; col[i * 3 + 1] = shade * 1.03; col[i * 3 + 2] = shade * 0.97;
   }
   geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
   geo.computeVertexNormals();
@@ -1341,29 +1357,30 @@ function makeCrownGeometry() {
 }
 
 function makeTrunkGeometry() {
-  // 单位高度树干：根部外扩、向上收分并带轻微弯曲（实际高度/粗细由实例缩放控制）
-  const geo = new THREE.CylinderGeometry(1, 1, 1, 10, 5, true);
+  // 单位高度树干：底部对齐 y=0，根部外扩、向上收分并带轻微弯曲（实际高度/粗细由实例缩放控制）
+  const geo = new THREE.CylinderGeometry(1, 1, 1, 12, 6, true);
+  geo.translate(0, 0.5, 0);
   const pos = geo.attributes.position;
   for (let i = 0; i < pos.count; i++) {
-    const y = pos.getY(i) + 0.5; // 0..1
+    const y = pos.getY(i); // 0..1
     const rx = pos.getX(i), rz = pos.getZ(i);
-    let rad = 0.23 + 0.25 * Math.pow(1 - y, 2.3);
-    const flare = Math.max(0, 1 - y / 0.14);
-    rad += 0.14 * flare * flare;
-    const bend = 0.05 * Math.sin(y * 3.3 + 0.5);
-    pos.setXYZ(i, rx * rad + bend * y, pos.getY(i), rz * rad + bend * 0.6 * y);
+    let rad = 0.2 + 0.23 * Math.pow(1 - y, 2.6);
+    const flare = Math.max(0, 1 - y / 0.13);
+    rad += 0.16 * flare * flare;
+    const bend = 0.045 * Math.sin(y * 3.3 + 0.5);
+    pos.setXYZ(i, rx * rad + bend * y, y, rz * rad + bend * 0.6 * y);
   }
   geo.computeVertexNormals();
   return geo;
 }
 
 const TREE_PROFILES = {
-  green: { trunkH: 2.9, R: 3.1, cyK: 0.62, shape: 'round', spread: 0.41, lobeR: 0.6, coreR: 0.72, yScale: 0.9 },
-  light: { trunkH: 2.8, R: 3.0, cyK: 0.62, shape: 'round', spread: 0.41, lobeR: 0.59, coreR: 0.7, yScale: 0.88 },
-  maple: { trunkH: 2.7, R: 3.0, cyK: 0.6, shape: 'round', spread: 0.44, lobeR: 0.59, coreR: 0.7, yScale: 0.86 },
-  blossom: { trunkH: 2.3, R: 3.3, cyK: 0.6, shape: 'round', spread: 0.5, lobeR: 0.58, coreR: 0.68, yScale: 0.82 },
-  ginkgo: { trunkH: 3.1, R: 2.15, cyK: 1.6, shape: 'tall' },
-  pine: { trunkH: 3.0, R: 2.9, cyK: 0.86, shape: 'tier' }
+  green: { trunkH: 2.9, R: 3.0, cyK: 0.60, shape: 'round', yScale: 0.9 },
+  light: { trunkH: 2.8, R: 2.95, cyK: 0.60, shape: 'round', yScale: 0.88 },
+  maple: { trunkH: 2.8, R: 2.9, cyK: 0.58, shape: 'round', yScale: 0.86 },
+  blossom: { trunkH: 2.3, R: 3.15, cyK: 0.58, shape: 'round', yScale: 0.84 },
+  ginkgo: { trunkH: 3.4, R: 2.15, cyK: 1.12, shape: 'tall' },
+  pine: { trunkH: 3.1, R: 2.75, cyK: 0.84, shape: 'tier' }
 };
 
 function createTreeSystem(group, items) {
@@ -1371,26 +1388,39 @@ function createTreeSystem(group, items) {
   const rnd = seeded(7731 + items.length);
   const tex = getTreeTextures();
   const trunkMat = new THREE.MeshStandardMaterial({ color: '#ffffff', map: tex.bark, roughness: 0.96, metalness: 0 });
-  // 内部实体叶团：带顶点明暗与叶面细纹
   const solidMat = new THREE.MeshStandardMaterial({ color: '#ffffff', map: tex.leaf, roughness: 0.95, metalness: 0, vertexColors: true });
-  // 外层叶簇卡片：镂空叶片贴图，形成真实的透空树冠边缘
-  const cardMat = new THREE.MeshStandardMaterial({ color: '#ffffff', map: tex.spray, alphaTest: 0.45, side: THREE.DoubleSide, roughness: 0.93, metalness: 0 });
-  const cardDepth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, map: tex.spray, alphaTest: 0.45 });
+  const cardMat = new THREE.MeshStandardMaterial({ color: '#ffffff', map: tex.spray, alphaTest: 0.42, side: THREE.DoubleSide, roughness: 0.93, metalness: 0 });
+  const cardDepth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, map: tex.spray, alphaTest: 0.42 });
   const trunkGeo = makeTrunkGeometry();
-  const branchGeo = new THREE.CylinderGeometry(0.5, 1, 1, 6, 1, true);
+  const branchGeo = new THREE.CylinderGeometry(0.34, 1, 1, 7, 1, true);
   branchGeo.translate(0, 0.5, 0);
   const solidGeo = makeCrownGeometry();
   const cardGeo = new THREE.PlaneGeometry(1, 1);
-  const SOLIDS = 3, CARDS = 16, BRANCHES = 3;
+  const SOLIDS = 5, CARDS = 40, BRANCHES = 4;
   const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, items.length);
   const branches = new THREE.InstancedMesh(branchGeo, trunkMat, items.length * BRANCHES);
   const solids = new THREE.InstancedMesh(solidGeo, solidMat, items.length * SOLIDS);
   const cards = new THREE.InstancedMesh(cardGeo, cardMat, items.length * CARDS);
   cards.customDepthMaterial = cardDepth;
   for (const m of [trunks, branches, solids, cards]) { m.castShadow = true; m.receiveShadow = false; m.frustumCulled = false; }
-  trunks.receiveShadow = false; solids.receiveShadow = true;
+  trunks.receiveShadow = false; solids.receiveShadow = false;
 
   const euler = new THREE.Euler();
+  const tallDefs = [
+    [0, 0.02, 0, 0.32, 1.55],
+    [0.05, 0.42, 0.02, 0.25, 1.42],
+    [-0.03, -0.4, 0.02, 0.26, 1.36],
+    [0.15, 0.12, 0.08, 0.2, 1.3],
+    [-0.15, 0.04, -0.08, 0.2, 1.3]
+  ];
+  const tierDefs = [
+    [0, -0.34, 0, 0.55, 0.62],
+    [0, -0.08, 0, 0.48, 0.68],
+    [0, 0.17, 0, 0.4, 0.74],
+    [0, 0.4, 0, 0.31, 0.8],
+    [0, 0.63, 0, 0.22, 0.88]
+  ];
+  const tierT = [0.05, 0.26, 0.47, 0.66, 0.83];
   let si = 0, ci = 0, bi = 0;
   items.forEach((t, i) => {
     const kind = t.kind || 'green';
@@ -1401,7 +1431,7 @@ function createTreeSystem(group, items) {
     const R = pr.R * s * (0.92 + rnd() * 0.16);
     const cy = baseY + trunkH + R * pr.cyK;
 
-    /* 树干 */
+    /* 树干：底部贴地，完整高度接入树冠 */
     tempObj.position.set(t.x, baseY, t.z);
     tempObj.rotation.set(0, rnd() * TAU, 0);
     tempObj.scale.set(s * 1.05, trunkH, s * 1.05);
@@ -1413,84 +1443,110 @@ function createTreeSystem(group, items) {
     const by0 = rnd() * TAU;
     for (let j = 0; j < BRANCHES; j++) {
       let tilt, blen, rad;
-      if (pr.shape === 'tall') { tilt = 0.34 + rnd() * 0.22; blen = R * (0.72 + rnd() * 0.22); rad = 0.07 * s; }
-      else if (pr.shape === 'tier') { tilt = 0.98 + rnd() * 0.3; blen = R * (0.58 + rnd() * 0.2); rad = 0.065 * s; }
-      else { tilt = 0.58 + rnd() * 0.3; blen = R * (0.58 + rnd() * 0.24); rad = 0.075 * s; }
-      const yaw = by0 + j * (TAU / BRANCHES) + (rnd() - 0.5) * 0.5;
-      const startY = baseY + trunkH * (0.7 + j * 0.075);
-      tempObj.position.set(t.x + Math.sin(yaw) * 0.03, startY, t.z + Math.cos(yaw) * 0.03);
+      if (pr.shape === 'tall') { tilt = 0.32 + rnd() * 0.2; blen = R * (0.9 + rnd() * 0.24); rad = 0.062 * s; }
+      else if (pr.shape === 'tier') { tilt = 1.12 + rnd() * 0.24; blen = R * (0.46 + rnd() * 0.16); rad = 0.052 * s; }
+      else { tilt = 0.56 + rnd() * 0.3; blen = R * (0.6 + rnd() * 0.22); rad = 0.064 * s; }
+      const yaw = by0 + j * (TAU / BRANCHES) + (rnd() - 0.5) * 0.45;
+      const startY = baseY + trunkH * Math.min(0.93, 0.66 + j * 0.07 + rnd() * 0.03);
+      tempObj.position.set(t.x + Math.sin(yaw) * 0.06 * s, startY, t.z + Math.cos(yaw) * 0.06 * s);
       tempObj.quaternion.setFromEuler(euler.set(tilt, yaw, 0, 'YXZ'));
       tempObj.scale.set(rad, blen, rad);
       tempObj.updateMatrix();
       branches.setMatrixAt(bi, tempObj.matrix);
-      branches.setColorAt(bi, new THREE.Color(TREE_TRUNK_TINTS[Math.floor(rnd() * TREE_TRUNK_TINTS.length)]).multiplyScalar(0.92));
+      branches.setColorAt(bi, new THREE.Color(TREE_TRUNK_TINTS[Math.floor(rnd() * TREE_TRUNK_TINTS.length)]).multiplyScalar(0.9));
       bi++;
     }
 
     const pal = TREE_PALETTES[kind] || TREE_PALETTES.green;
     const base = new THREE.Color(pal[Math.floor(rnd() * pal.length)]);
-    base.offsetHSL((rnd() - 0.5) * 0.02, 0, (rnd() - 0.5) * 0.04);
+    base.offsetHSL((rnd() - 0.5) * 0.02, 0, (rnd() - 0.5) * 0.035);
 
-    /* 树冠内部：3 个较暗的实体叶团，挡住卡片缝隙里的天空 */
-    const solidDefs = pr.shape === 'tall'
-      ? [[0, 0.02, 0, 0.22, 1.7], [0, -0.48, 0, 0.2, 1.1], [0, 0.5, 0, 0.17, 1.05]]
-      : pr.shape === 'tier'
-        ? [[0, -0.4, 0, 0.5, 0.3], [0, 0.1, 0, 0.4, 0.3], [0, 0.58, 0, 0.26, 0.32]]
-        : [[0, 0.0, 0, 0.44, pr.yScale * 0.84], [0, -0.18, 0, 0.34, pr.yScale * 0.78], [0, 0.26, 0, 0.29, pr.yScale * 0.78]];
+    /* 树冠内部：5 个相互咬合的实体叶团，形成饱满有机的体量 */
+    const ringRot = rnd() * TAU;
     for (let j = 0; j < SOLIDS; j++) {
-      const sd = solidDefs[j];
-      tempObj.position.set(t.x + sd[0] * R, cy + sd[1] * R, t.z + sd[2] * R);
+      let ox, oy, oz, rr, ys;
+      if (pr.shape === 'tall') {
+        const d = tallDefs[j];
+        ox = d[0] + (rnd() - 0.5) * 0.04; oy = d[1] + (rnd() - 0.5) * 0.03; oz = d[2] + (rnd() - 0.5) * 0.04;
+        rr = d[3]; ys = d[4];
+      } else if (pr.shape === 'tier') {
+        const d = tierDefs[j];
+        ox = d[0] + (rnd() - 0.5) * 0.06; oy = d[1] + (rnd() - 0.5) * 0.025; oz = d[2] + (rnd() - 0.5) * 0.06;
+        rr = d[3]; ys = d[4];
+      } else if (j === 0) {
+        ox = 0; oy = 0.05; oz = 0; rr = 0.42; ys = 0.9;
+      } else {
+        const a = ringRot + (j - 1) * TAU / 4 + (rnd() - 0.5) * 0.3;
+        const el = ((j - 1) % 2 === 0 ? 1 : -1) * (0.46 + (rnd() - 0.5) * 0.14);
+        ox = Math.cos(a) * Math.cos(el) * 0.32;
+        oz = Math.sin(a) * Math.cos(el) * 0.32;
+        oy = Math.sin(el) * 0.3;
+        rr = 0.31 + rnd() * 0.04;
+        ys = 0.86 + rnd() * 0.09;
+      }
+      tempObj.position.set(t.x + ox * R, cy + oy * R, t.z + oz * R);
       tempObj.rotation.set(0, rnd() * TAU, 0);
-      const rr = sd[3] * R;
-      tempObj.scale.set(rr, rr * sd[4], rr);
+      const srad = rr * R;
+      tempObj.scale.set(srad, srad * ys, srad);
       tempObj.updateMatrix();
       solids.setMatrixAt(si, tempObj.matrix);
-      const sc = base.clone(); if (pr.shape === 'tall') sc.offsetHSL(0, 0.01, -0.07); else sc.offsetHSL(0, 0.02, -0.2 + (j === 2 ? 0.04 : 0));
+      const sc = base.clone();
+      if (pr.shape === 'tall') sc.offsetHSL(0, 0.008, -0.02);
+      else if (pr.shape === 'tier') sc.offsetHSL(0, 0.012, 0.012 + j * 0.006);
+      else sc.offsetHSL(0, 0.012, -0.025 + (j === 0 ? -0.008 : 0.01));
       solids.setColorAt(si, sc); si++;
     }
 
-    /* 树冠外层：12 张随机朝向的叶簇卡片，按树种塑形 */
+    /* 树冠外层：40 张叶簇卡片沿树冠外表面朝外包覆，形成蓬松饱满的叶冠 */
     const rot0 = rnd() * TAU;
     for (let j = 0; j < CARDS; j++) {
-      let px, py, pz, cs, tilt, yaw, roll, lift = 0.5;
+      let px, py, pz, cs, pitch, yaw, roll, lift;
       if (pr.shape === 'tall') {
-        const innerK = j - (CARDS - 3), inner = innerK >= 0;
-        const t01 = inner ? 0.34 + innerK * 0.16 : (j + 0.5) / (CARDS - 3);
-        const a = rnd() * TAU;
-        const taper = 1 - 0.46 * Math.abs(t01 * 2 - 1);
-        const rad = (inner ? 0.02 + rnd() * 0.04 : 0.04 + Math.sqrt(rnd()) * 0.52) * R * taper;
+        const t01 = (j + 0.5) / CARDS;
+        const a = j * 2.399963229728653 + rot0 + (rnd() - 0.5) * 0.35;
+        const taper = 0.45 + 0.55 * Math.sin(Math.PI * clamp(t01 * 0.96 + 0.02, 0, 1));
+        const rad = R * (0.16 + 0.34 * taper) * (0.9 + rnd() * 0.22);
         px = Math.cos(a) * rad; pz = Math.sin(a) * rad;
-        py = (-1.04 + 2.04 * t01 + (rnd() - 0.5) * 0.08) * R;
-        cs = R * (1.02 - 0.2 * Math.abs(t01 * 2 - 1)) * (inner ? 1.02 : 0.82 + rnd() * 0.24);
-        tilt = inner ? (innerK - 1) * 0.16 : (rnd() - 0.5) * 0.8;
-        yaw = inner ? 0.32 + innerK * 1.047 : rot0 + rnd() * TAU;
-        roll = inner ? (innerK - 1) * 0.1 : (rnd() - 0.5) * 0.7; lift = t01;
+        py = (-0.98 + 2.0 * t01 + (rnd() - 0.5) * 0.07) * R;
+        cs = R * (0.58 - 0.16 * Math.abs(t01 * 2 - 1)) * (0.88 + rnd() * 0.22);
+        pitch = -(t01 - 0.5) * 0.95 + (rnd() - 0.5) * 0.35;
+        yaw = a + (rnd() - 0.5) * 0.5; roll = rnd() * TAU;
+        lift = t01;
       } else if (pr.shape === 'tier') {
-        const tier = j % 6, t01 = tier / 5;
-        const a = rnd() * TAU;
-        const rad = R * (0.2 + Math.sqrt(rnd()) * 0.62) * (1.02 - 0.56 * Math.pow(t01, 1.1));
-        px = Math.cos(a) * rad; pz = Math.sin(a) * rad;
-        py = (-0.56 + 1.54 * t01 + (rnd() - 0.5) * 0.14) * R;
-        cs = R * (0.8 - 0.24 * t01) * (0.85 + rnd() * 0.25);
-        tilt = (rnd() - 0.5) * 0.55; yaw = a + (rnd() - 0.5) * 1.2; roll = (rnd() - 0.5) * 0.6; lift = t01;
+        const tierIdx = Math.floor(j / 8);
+        const t01 = clamp(tierT[tierIdx] + (rnd() - 0.5) * 0.055, 0, 1);
+        const a = j * 2.399963229728653 + rot0 + (rnd() - 0.5) * 0.32;
+        const ringR = R * (0.7 * Math.pow(1 - t01, 0.9) + 0.06) * (0.82 + rnd() * 0.2);
+        px = Math.cos(a) * ringR; pz = Math.sin(a) * ringR;
+        py = (-0.58 + 1.4 * t01 + (rnd() - 0.5) * 0.06) * R;
+        cs = R * (0.5 - 0.2 * t01 + rnd() * 0.08);
+        pitch = -0.22 - 0.18 * t01 + (rnd() - 0.5) * 0.35;
+        yaw = a + (rnd() - 0.5) * 0.55; roll = rnd() * TAU;
+        lift = t01;
       } else {
-        const u = rnd() * 2 - 1, ph = rnd() * TAU, sq = Math.sqrt(1 - u * u);
-        const dx = sq * Math.cos(ph), dy = u, dz = sq * Math.sin(ph);
-        const rr = 0.74 + rnd() * 0.4;
-        px = dx * R * 0.6 * rr; pz = dz * R * 0.6 * rr;
-        py = Math.max(-0.3, Math.min(0.55, dy * 0.56 * rr)) * R;
-        cs = R * (0.92 + rnd() * 0.28) * (0.9 + 0.14 * (1 - Math.abs(dy)));
-        tilt = (rnd() - 0.5) * 1.1; yaw = rot0 + rnd() * TAU; roll = (rnd() - 0.5) * 0.8;
-        lift = Math.max(0, Math.min(1, 0.5 + py / (R * 1.1)));
+        const u = 1 - 2 * (j + 0.5) / CARDS;
+        const ph = j * 2.399963229728653 + rot0;
+        const sq = Math.sqrt(Math.max(0.02, 1 - u * u));
+        let dx = sq * Math.cos(ph), dz = sq * Math.sin(ph);
+        const dy = u;
+        const nl = Math.hypot(dx, dz) || 1; dx /= nl; dz /= nl;
+        const sh = 0.7 + rnd() * 0.15;
+        px = dx * R * sh; pz = dz * R * sh;
+        py = dy * R * (0.5 + rnd() * 0.12);
+        cs = R * (0.58 + rnd() * 0.18);
+        yaw = Math.atan2(dx, dz) + (rnd() - 0.5) * 0.55;
+        pitch = -Math.asin(Math.max(-0.86, Math.min(0.86, dy * 0.8))) + (rnd() - 0.5) * 0.32;
+        roll = rnd() * TAU;
+        lift = clamp(0.5 + dy * 0.5, 0, 1);
       }
       tempObj.position.set(t.x + px, cy + py, t.z + pz);
-      tempObj.rotation.set(tilt, yaw, roll);
+      tempObj.rotation.set(pitch, yaw, roll, 'YXZ');
       tempObj.scale.set(cs, cs, cs);
       tempObj.updateMatrix();
       cards.setMatrixAt(ci, tempObj.matrix);
       const cc = base.clone();
-      cc.offsetHSL((rnd() - 0.5) * 0.02, 0.03 * (1 - lift), -0.045 + lift * 0.1 + (rnd() - 0.5) * 0.045);
-      if (kind === 'blossom' && rnd() < 0.4) cc.offsetHSL(-0.012, 0.03, -0.005);
+      cc.offsetHSL((rnd() - 0.5) * 0.018, 0.015, -0.025 + lift * 0.085 + (rnd() - 0.5) * 0.035);
+      if (kind === 'blossom' && rnd() < 0.35) cc.offsetHSL(-0.01, 0.02, -0.01);
       cards.setColorAt(ci, cc); ci++;
     }
   });

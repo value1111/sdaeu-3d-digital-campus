@@ -1132,6 +1132,7 @@ body.game-mode.win-open #gameHud > :not(#gameWin) { opacity: .18; pointer-events
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 /* ===== 01_core.js ===== */
 /* ==========================================================================
@@ -2010,18 +2011,1547 @@ function detCyl(parent, r, h, px, py, pz, mat, id, cast = false) {
   return m;
 }
 
+/* --------------------------------------------------------------------------
+   可进入建筑系统：立面门洞、室内大厅、家具陈设与室内碰撞
+   -------------------------------------------------------------------------- */
+const ENTERABLE_BUILDINGS = [];
+const I_GEO = {
+  box: new THREE.BoxGeometry(1, 1, 1),
+  cyl: new THREE.CylinderGeometry(0.5, 0.5, 1, 12),
+  cylHi: new THREE.CylinderGeometry(0.5, 0.5, 1, 24),
+  sph: new THREE.SphereGeometry(0.5, 10, 7),
+  plane: new THREE.PlaneGeometry(1, 1),
+  cone: new THREE.ConeGeometry(0.5, 1, 12),
+  torus: new THREE.TorusGeometry(0.5, 0.08, 6, 16)
+};
+const I_MAT_CACHE = new Map();
+function iMat(color, rough = 0.82, metal = 0.02, emi = 0.1) {
+  const key = `${color}|${rough}|${metal}|${emi}`;
+  if (!I_MAT_CACHE.has(key)) {
+    const m = new THREE.MeshStandardMaterial({ color, roughness: rough, metalness: metal });
+    if (emi > 0) { m.emissive = new THREE.Color(color); m.emissiveIntensity = emi; }
+    I_MAT_CACHE.set(key, m);
+  }
+  return I_MAT_CACHE.get(key);
+}
+const I_GLOW_CACHE = new Map();
+function iGlow(color = '#fff1cf') {
+  if (!I_GLOW_CACHE.has(color)) I_GLOW_CACHE.set(color, new THREE.MeshBasicMaterial({ color, toneMapped: false }));
+  return I_GLOW_CACHE.get(color);
+}
+function iPart(parent, geo, mat, x, y, z, sx = 1, sy = sx, sz = sx, ry = 0, rx = 0, rz = 0) {
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(x, y, z); m.scale.set(sx, sy, sz); m.rotation.set(rx, ry, rz);
+  m.castShadow = false; m.receiveShadow = false;
+  parent.add(m);
+  return m;
+}
+function iBox(parent, w, h, d, x, y, z, mat, ry = 0) {
+  return iPart(parent, I_GEO.box, mat, x, y, z, w, h, d, ry);
+}
+function iCyl(parent, dia, height, x, y, z, mat, hi = false, rx = 0, rz = 0) {
+  return iPart(parent, hi ? I_GEO.cylHi : I_GEO.cyl, mat, x, y, z, dia, height, dia, 0, rx, rz);
+}
+function iSph(parent, dx, dy, dz, x, y, z, mat) {
+  return iPart(parent, I_GEO.sph, mat, x, y, z, dx, dy, dz);
+}
+function iPlane(parent, w, h, x, y, z, mat, ry = 0, rx = 0) {
+  return iPart(parent, I_GEO.plane, mat, x, y, z, w, h, 1, ry, rx, 0);
+}
+
+/* 在立面材质上切出底层门洞（alphaTest 镂空），其余立面保持原样 */
+function makeDoorAlphaMap(faceW, faceH, doorW, doorH) {
+  const c = document.createElement('canvas'); c.width = 160; c.height = 160;
+  const x = c.getContext('2d');
+  x.fillStyle = '#fff'; x.fillRect(0, 0, 160, 160);
+  const hw = clamp((doorW / faceW) * 0.5, 0.015, 0.42) * 160;
+  const hh = clamp(doorH / faceH, 0.05, 0.9) * 160;
+  x.fillStyle = '#000'; x.fillRect(80 - hw, 160 - hh, hw * 2, hh + 1);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.minFilter = THREE.LinearFilter; tex.magFilter = THREE.LinearFilter;
+  tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.needsUpdate = true;
+  return tex;
+}
+function cutFacadeMaterial(baseMat, faceW, faceH, doorW, doorH, em) {
+  const cut = baseMat.clone();
+  cut.alphaMap = makeDoorAlphaMap(faceW, faceH, doorW, doorH);
+  cut.alphaTest = 0.5; cut.transparent = false; cut.needsUpdate = true;
+  emissives.push({ mat: cut, vals: em || [0, 0.42, 1.35] });
+  return cut;
+}
+
+function makeInteriorSignTex(title, sub = '', opt = {}) {
+  const W = opt.w || 640, H = opt.h || 200;
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const x = c.getContext('2d');
+  const g = x.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, opt.bg1 || '#224238'); g.addColorStop(1, opt.bg2 || '#152a23');
+  x.fillStyle = g; x.fillRect(0, 0, W, H);
+  x.strokeStyle = opt.border || 'rgba(212,176,112,.9)'; x.lineWidth = Math.max(3, H * 0.022); x.strokeRect(8, 8, W - 16, H - 16);
+  x.strokeStyle = 'rgba(255,255,255,.18)'; x.lineWidth = 1.5; x.strokeRect(15, 15, W - 30, H - 30);
+  x.textAlign = 'center'; x.textBaseline = 'middle';
+  x.fillStyle = opt.fg || '#f5e5c0';
+  const fs = Math.min(H * 0.46, (W * 0.87) / Math.max(2, title.length * 1.03));
+  x.font = `700 ${fs}px ${FONT_SERIF}`;
+  x.fillText(title, W / 2, sub ? H * 0.42 : H * 0.5);
+  if (sub) {
+    x.fillStyle = opt.subFg || 'rgba(240,230,208,.82)';
+    x.font = `600 ${Math.min(H * 0.155, W * 0.055)}px ${FONT_SANS}`;
+    x.fillText(sub, W / 2, H * 0.76);
+  }
+  if (opt.emblem) {
+    x.beginPath(); x.arc(H * 0.22, H * 0.22, H * 0.1, 0, TAU); x.strokeStyle = opt.border || '#d4b070'; x.lineWidth = 3; x.stroke();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = Math.max(2, Math.min(4, MAX_ANISO));
+  return tex;
+}
+const I_SIGN_MAT_CACHE = new Map();
+function getSignMat(title, sub = '', opt = {}) {
+  const key = `${title}|${sub}|${opt.w || 640}|${opt.h || 200}|${opt.bg1 || ''}|${opt.fg || ''}`;
+  if (!I_SIGN_MAT_CACHE.has(key)) {
+    I_SIGN_MAT_CACHE.set(key, new THREE.MeshBasicMaterial({ map: makeInteriorSignTex(title, sub, opt), toneMapped: false }));
+  }
+  return I_SIGN_MAT_CACHE.get(key);
+}
+function iSign(parent, title, sub, w, h, x, y, z, ry = 0, opt = {}) {
+  return iPlane(parent, w, h, x, y, z, getSignMat(title, sub, opt), ry);
+}
+
+/* 室内地面材质（程序化拼花） */
+const I_FLOOR_TEX = new Map();
+function drawFloorCanvas(kind) {
+  const c = document.createElement('canvas'); c.width = 512; c.height = 512;
+  const x = c.getContext('2d');
+  const rnd = seeded({ terrazzo: 511, wood: 522, tile: 533, epoxy: 544, stone: 555 }[kind] || 566);
+  if (kind === 'wood') {
+    x.fillStyle = '#b2824e'; x.fillRect(0, 0, 512, 512);
+    for (let r = 0; r < 8; r++) {
+      const y = r * 64;
+      x.fillStyle = r % 2 ? '#ab7a46' : '#b98a55'; x.fillRect(0, y, 512, 64);
+      x.strokeStyle = 'rgba(85,55,30,.5)'; x.lineWidth = 2; x.beginPath(); x.moveTo(0, y + 0.5); x.lineTo(512, y + 0.5); x.stroke();
+      for (let k = 0; k < 26; k++) {
+        const yy = y + 5 + rnd() * 54;
+        x.strokeStyle = rnd() < 0.5 ? 'rgba(110,72,38,.22)' : 'rgba(236,204,156,.18)';
+        x.lineWidth = 1 + rnd() * 1.6;
+        x.beginPath(); x.moveTo(rnd() * 512, yy); x.bezierCurveTo(rnd() * 512, yy + rnd() * 5 - 2.5, rnd() * 512, yy + rnd() * 5 - 2.5, rnd() * 512, yy + rnd() * 4 - 2); x.stroke();
+      }
+      for (let j = 0; j < 2; j++) {
+        const px = ((j * 2 + r + 1) * 96 + rnd() * 40) % 512;
+        x.fillStyle = 'rgba(70,45,24,.5)'; x.fillRect(px, y, 2.5, 64);
+      }
+    }
+  } else if (kind === 'stone') {
+    x.fillStyle = '#d9d2c4'; x.fillRect(0, 0, 512, 512);
+    for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) {
+      const px = i * 128, py = j * 128;
+      x.fillStyle = (i + j) % 2 ? '#ddd6c8' : '#d3cbbc'; x.fillRect(px + 2, py + 2, 124, 124);
+      for (let k = 0; k < 3; k++) {
+        x.strokeStyle = rnd() < 0.5 ? 'rgba(255,255,255,.34)' : 'rgba(128,116,98,.22)';
+        x.lineWidth = 1 + rnd() * 2;
+        x.beginPath(); x.moveTo(px + rnd() * 128, py + rnd() * 128);
+        x.bezierCurveTo(px + rnd() * 128, py + rnd() * 128, px + rnd() * 128, py + rnd() * 128, px + rnd() * 128, py + rnd() * 128); x.stroke();
+      }
+    }
+    x.strokeStyle = 'rgba(140,130,112,.45)'; x.lineWidth = 2;
+    for (let k = 0; k <= 512; k += 128) { x.beginPath(); x.moveTo(k, 0); x.lineTo(k, 512); x.stroke(); x.beginPath(); x.moveTo(0, k); x.lineTo(512, k); x.stroke(); }
+  } else if (kind === 'tile') {
+    x.fillStyle = '#e8dfcf'; x.fillRect(0, 0, 512, 512);
+    for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) {
+      const px = i * 128, py = j * 128;
+      x.fillStyle = (i + j) % 2 ? '#eee6d8' : '#e2d7c4'; x.fillRect(px + 2, py + 2, 124, 124);
+      x.fillStyle = 'rgba(255,255,255,.2)'; x.fillRect(px + 4, py + 4, 118, 3);
+      x.fillStyle = 'rgba(120,105,85,.1)'; x.fillRect(px + 6, py + 116, 116, 4);
+    }
+    x.strokeStyle = 'rgba(160,148,128,.6)'; x.lineWidth = 3;
+    for (let k = 0; k <= 512; k += 128) { x.beginPath(); x.moveTo(k, 0); x.lineTo(k, 512); x.stroke(); x.beginPath(); x.moveTo(0, k); x.lineTo(512, k); x.stroke(); }
+  } else if (kind === 'epoxy') {
+    x.fillStyle = '#7f8f89'; x.fillRect(0, 0, 512, 512);
+    for (let i = 0; i < 1400; i++) {
+      x.fillStyle = rnd() < 0.5 ? 'rgba(255,255,255,.06)' : 'rgba(30,40,38,.08)';
+      x.fillRect(rnd() * 512, rnd() * 512, 1 + rnd() * 2.4, 1 + rnd() * 2.4);
+    }
+    x.strokeStyle = 'rgba(40,52,48,.35)'; x.lineWidth = 2;
+    for (let k = 0; k <= 512; k += 256) { x.beginPath(); x.moveTo(k, 0); x.lineTo(k, 512); x.stroke(); x.beginPath(); x.moveTo(0, k); x.lineTo(512, k); x.stroke(); }
+  } else {
+    x.fillStyle = '#d8d1c2'; x.fillRect(0, 0, 512, 512);
+    for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) {
+      const px = i * 128, py = j * 128;
+      x.fillStyle = (i + j) % 2 ? '#ddd6c8' : '#d2c9b7'; x.fillRect(px + 1, py + 1, 126, 126);
+      for (let k = 0; k < 46; k++) {
+        const cols = ['rgba(115,110,96,.35)', 'rgba(255,252,240,.42)', 'rgba(156,133,104,.3)', 'rgba(99,116,108,.28)', 'rgba(190,174,146,.4)'];
+        x.fillStyle = cols[Math.floor(rnd() * cols.length)];
+        x.beginPath(); x.ellipse(px + rnd() * 126, py + rnd() * 126, 0.8 + rnd() * 2.4, 0.7 + rnd() * 1.8, rnd() * 3.14, 0, TAU); x.fill();
+      }
+    }
+    x.strokeStyle = 'rgba(140,128,108,.45)'; x.lineWidth = 2;
+    for (let k = 0; k <= 512; k += 128) { x.beginPath(); x.moveTo(k, 0); x.lineTo(k, 512); x.stroke(); x.beginPath(); x.moveTo(0, k); x.lineTo(512, k); x.stroke(); }
+  }
+  return c;
+}
+const I_FLOOR_MAT = new Map();
+function getInteriorFloorMat(kind, w, d) {
+  const key = `${kind}|${Math.round(w * 4)}|${Math.round(d * 4)}`;
+  if (I_FLOOR_MAT.has(key)) return I_FLOOR_MAT.get(key);
+  if (!I_FLOOR_TEX.has(kind)) {
+    const tex = new THREE.CanvasTexture(drawFloorCanvas(kind));
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.anisotropy = Math.max(2, Math.min(4, MAX_ANISO));
+    I_FLOOR_TEX.set(kind, tex);
+  }
+  const tex = I_FLOOR_TEX.get(kind).clone(); tex.needsUpdate = true;
+  const scale = kind === 'wood' ? 3.4 : 4.2;
+  tex.repeat.set(Math.max(1, w / scale), Math.max(1, d / scale));
+  const mat = new THREE.MeshStandardMaterial({
+    map: tex, roughness: kind === 'wood' ? 0.58 : kind === 'epoxy' ? 0.5 : 0.42,
+    metalness: 0.04, emissive: '#3a352c', emissiveIntensity: 0.12
+  });
+  I_FLOOR_MAT.set(key, mat);
+  return mat;
+}
+
+/* 室内"窗景"：白天的天空、树影与窗框 */
+let _iWindowMat = null;
+function getInteriorWindowMat() {
+  if (_iWindowMat) return _iWindowMat;
+  const c = document.createElement('canvas'); c.width = 256; c.height = 320;
+  const x = c.getContext('2d');
+  const sky = x.createLinearGradient(0, 0, 0, 320);
+  sky.addColorStop(0, '#7fbde8'); sky.addColorStop(0.55, '#bfe1f4'); sky.addColorStop(1, '#eef8fb');
+  x.fillStyle = sky; x.fillRect(0, 0, 256, 320);
+  const sun = x.createRadialGradient(190, 64, 4, 190, 64, 90);
+  sun.addColorStop(0, 'rgba(255,250,225,.95)'); sun.addColorStop(1, 'rgba(255,250,225,0)');
+  x.fillStyle = sun; x.fillRect(0, 0, 256, 240);
+  x.fillStyle = 'rgba(255,255,255,.55)';
+  for (const [cx, cy, r] of [[62, 82, 34], [92, 74, 26], [130, 104, 22]]) { x.beginPath(); x.ellipse(cx, cy, r, r * 0.55, 0, 0, TAU); x.fill(); }
+  x.fillStyle = 'rgba(104,142,104,.72)';
+  for (let i = 0; i < 14; i++) { x.beginPath(); x.ellipse(i * 20, 300 + (i % 3) * 6, 22, 34 + (i % 4) * 8, 0, 0, TAU); x.fill(); }
+  x.fillStyle = 'rgba(188,204,196,.55)';
+  for (let i = 0; i < 5; i++) x.fillRect(18 + i * 46, 232 - (i % 2) * 18, 34, 70);
+  x.strokeStyle = '#f2f1eb'; x.lineWidth = 14; x.strokeRect(7, 7, 242, 306);
+  x.fillStyle = '#f2f1eb'; x.fillRect(124, 0, 8, 320); x.fillRect(0, 156, 256, 8);
+  _iWindowMat = new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), toneMapped: false });
+  _iWindowMat.map.colorSpace = THREE.SRGBColorSpace;
+  return _iWindowMat;
+}
+
+/* 书架、菜单、海报贴图 */
+let _iBooksMat = null;
+function getBooksMat() {
+  if (_iBooksMat) return _iBooksMat;
+  const c = document.createElement('canvas'); c.width = 256; c.height = 256;
+  const x = c.getContext('2d');
+  x.fillStyle = '#5e4229'; x.fillRect(0, 0, 256, 256);
+  const rnd = seeded(9127);
+  const palette = ['#b84c3c', '#d0a24a', '#3f6c77', '#56845e', '#e6ddc8', '#8f5d88', '#c97b45', '#2f4a6d', '#8b3f3f', '#d8c58f'];
+  for (let row = 0; row < 4; row++) {
+    const y0 = 10 + row * 61;
+    x.fillStyle = '#3d2a1a'; x.fillRect(6, y0 + 52, 244, 7);
+    let px = 9;
+    while (px < 246) {
+      const bw = 5 + Math.floor(rnd() * 9), bh = 32 + Math.floor(rnd() * 16);
+      x.fillStyle = palette[Math.floor(rnd() * palette.length)];
+      x.fillRect(px, y0 + 52 - bh, bw, bh);
+      x.fillStyle = 'rgba(255,255,255,.25)'; x.fillRect(px + 1, y0 + 52 - bh + 4, bw - 2, 2);
+      x.fillStyle = 'rgba(0,0,0,.25)'; x.fillRect(px + bw - 1, y0 + 52 - bh, 1.5, bh);
+      px += bw + (rnd() < 0.16 ? 5 : 1);
+    }
+  }
+  x.strokeStyle = '#47301c'; x.lineWidth = 6; x.strokeRect(3, 3, 250, 250);
+  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+  _iBooksMat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.85, emissive: '#3a3226', emissiveIntensity: 0.16 });
+  return _iBooksMat;
+}
+let _iMenuMats = null;
+function getMenuMats() {
+  if (_iMenuMats) return _iMenuMats;
+  const make = (title, rows, accent) => {
+    const c = document.createElement('canvas'); c.width = 512; c.height = 220;
+    const x = c.getContext('2d');
+    x.fillStyle = '#221d18'; x.fillRect(0, 0, 512, 220);
+    x.fillStyle = accent; x.fillRect(0, 0, 512, 48);
+    x.fillStyle = '#fff7e6'; x.font = `700 30px ${FONT_SANS}`; x.textAlign = 'center'; x.textBaseline = 'middle';
+    x.fillText(title, 256, 25);
+    rows.forEach(([a, b], i) => {
+      x.fillStyle = '#ffe6ad'; x.font = `600 23px ${FONT_SANS}`; x.textAlign = 'left'; x.fillText(a, 28, 72 + i * 34);
+      x.fillStyle = '#ffffff'; x.textAlign = 'right'; x.fillText(b, 486, 72 + i * 34);
+      x.strokeStyle = 'rgba(255,255,255,.16)'; x.lineWidth = 1; x.beginPath(); x.moveTo(28, 90 + i * 34); x.lineTo(486, 90 + i * 34); x.stroke();
+    });
+    const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+    return new THREE.MeshBasicMaterial({ map: tex, toneMapped: false });
+  };
+  _iMenuMats = [
+    make('今日套餐 · 自选窗口', [['红烧肉套餐', '¥15'], ['番茄牛腩饭', '¥16'], ['宫保鸡丁饭', '¥13'], ['时蔬素拼', '¥9']], '#b8542f'),
+    make('面食 · 风味小吃', [['牛肉拉面', '¥12'], ['酸辣粉', '¥9'], ['手工水饺', '¥11'], ['滕州菜煎饼', '¥8']], '#2f6d58'),
+    make('饮品 · 烘焙', [['鲜榨果汁', '¥6'], ['现磨豆浆', '¥3'], ['蛋挞 / 面包', '¥5'], ['冰镇酸梅汤', '¥4']], '#8a5a2c')
+  ];
+  return _iMenuMats;
+}
+let _iPosterMats = null;
+function getPosterMats() {
+  if (_iPosterMats) return _iPosterMats;
+  const make = (title, sub, bg, accent) => {
+    const c = document.createElement('canvas'); c.width = 320; c.height = 200;
+    const x = c.getContext('2d');
+    const g = x.createLinearGradient(0, 0, 320, 200); g.addColorStop(0, bg); g.addColorStop(1, '#f7f4ec');
+    x.fillStyle = g; x.fillRect(0, 0, 320, 200);
+    x.fillStyle = accent; x.fillRect(0, 0, 12, 200);
+    x.fillStyle = '#23352f'; x.font = `700 30px ${FONT_SERIF}`; x.textAlign = 'left'; x.textBaseline = 'middle';
+    x.fillText(title, 32, 78);
+    x.fillStyle = 'rgba(45,64,56,.75)'; x.font = `600 17px ${FONT_SANS}`;
+    x.fillText(sub, 32, 122);
+    x.fillStyle = accent; x.fillRect(32, 148, 120, 5); x.fillRect(32, 160, 76, 4);
+    const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+    return new THREE.MeshStandardMaterial({ map: tex, roughness: 0.8, emissive: '#3a352c', emissiveIntensity: 0.14 });
+  };
+  _iPosterMats = [
+    make('教学通知', '2026 秋季学期 · 课程与考试安排', '#e9efe6', '#3f7259'),
+    make('校园安全', '消防疏散示意 · 安全出口指引', '#f5ebdf', '#b26a45'),
+    make('学术讲座', '人工智能与智慧农业专题报告', '#e6edf3', '#39688a')
+  ];
+  return _iPosterMats;
+}
+let _iCourtMat = null;
+function getBasketballCourtMat() {
+  if (_iCourtMat) return _iCourtMat;
+  const c = document.createElement('canvas'); c.width = 768; c.height = 1024;
+  const x = c.getContext('2d');
+  const rnd = seeded(7113);
+  x.fillStyle = '#c89458'; x.fillRect(0, 0, 768, 1024);
+  for (let i = 0; i < 24; i++) {
+    x.fillStyle = i % 2 ? 'rgba(255,225,170,.06)' : 'rgba(90,55,25,.07)';
+    x.fillRect(i * 32, 0, 32, 1024);
+    x.strokeStyle = 'rgba(88,55,28,.22)'; x.lineWidth = 1; x.beginPath(); x.moveTo(i * 32, 0); x.lineTo(i * 32, 1024); x.stroke();
+  }
+  for (let k = 0; k < 180; k++) {
+    x.strokeStyle = rnd() < 0.5 ? 'rgba(110,70,34,.14)' : 'rgba(255,230,180,.12)'; x.lineWidth = 1 + rnd() * 2;
+    const yy = rnd() * 1024; x.beginPath(); x.moveTo(0, yy); x.bezierCurveTo(256, yy + rnd() * 10 - 5, 512, yy + rnd() * 10 - 5, 768, yy + rnd() * 8 - 4); x.stroke();
+  }
+  x.strokeStyle = 'rgba(250,248,240,.92)'; x.lineWidth = 6; x.strokeRect(28, 28, 712, 968);
+  x.lineWidth = 4; x.beginPath(); x.moveTo(28, 512); x.lineTo(740, 512); x.stroke();
+  x.beginPath(); x.arc(384, 512, 108, 0, TAU); x.stroke();
+  x.beginPath(); x.arc(384, 512, 56, 0, TAU); x.stroke();
+  for (const end of [0, 1]) {
+    const sy = end ? -1 : 1, cy = end ? 996 : 28;
+    x.strokeRect(262, end ? 902 : 28, 244, 112);
+    x.beginPath(); x.arc(384, end ? 902 : 122, 56, 0, TAU); x.stroke();
+    x.beginPath(); x.arc(384, end ? 920 : 104, 118, end ? Math.PI : 0, end ? TAU : Math.PI); x.stroke();
+    x.strokeStyle = 'rgba(250,248,240,.88)'; x.lineWidth = 3;
+    x.beginPath(); x.arc(384, cy + sy * 42, 30, 0, TAU); x.stroke();
+    x.strokeStyle = 'rgba(250,248,240,.92)'; x.lineWidth = 4;
+  }
+  x.fillStyle = 'rgba(250,248,240,.4)'; x.font = `700 68px ${FONT_SANS}`; x.textAlign = 'center'; x.textBaseline = 'middle';
+  x.fillText('SDAEU', 384, 330);
+  x.font = `700 34px ${FONT_SANS}`; x.fillText('山东农业工程学院', 384, 690);
+  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = Math.max(2, Math.min(4, MAX_ANISO));
+  _iCourtMat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.5, metalness: 0.04, emissive: '#3a3226', emissiveIntensity: 0.13 });
+  return _iCourtMat;
+}
+let _iTrainingCourtMat = null;
+function getTrainingCourtMat() {
+  if (_iTrainingCourtMat) return _iTrainingCourtMat;
+  const c = document.createElement('canvas'); c.width = 512; c.height = 512;
+  const x = c.getContext('2d');
+  x.fillStyle = '#5f8b7c'; x.fillRect(0, 0, 512, 512);
+  x.fillStyle = '#6c9989'; for (let i = 0; i < 8; i++) x.fillRect(0, i * 64, 512, 32);
+  x.strokeStyle = 'rgba(250,250,246,.92)'; x.lineWidth = 8; x.strokeRect(40, 64, 432, 384);
+  x.lineWidth = 4; x.beginPath(); x.moveTo(40, 256); x.lineTo(472, 256); x.stroke();
+  x.beginPath(); x.moveTo(256, 64); x.lineTo(256, 448); x.stroke();
+  x.strokeRect(40, 160, 432, 192);
+  x.fillStyle = 'rgba(250,250,246,.85)'; x.font = `700 30px ${FONT_SANS}`; x.textAlign = 'center'; x.textBaseline = 'middle';
+  x.fillText('综合训练馆', 256, 256);
+  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+  _iTrainingCourtMat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.6, metalness: 0.02, emissive: '#3a352c', emissiveIntensity: 0.13 });
+  return _iTrainingCourtMat;
+}
+
+/* 把一栋建筑室内的静态网格按材质合并，控制 draw call */
+function mergeStaticMeshes(root, id) {
+  root.updateMatrixWorld(true);
+  const invRoot = new THREE.Matrix4().copy(root.matrixWorld).invert();
+  const buckets = new Map();
+  root.traverse(obj => {
+    if (!obj.isMesh || obj.isInstancedMesh || Array.isArray(obj.material)) return;
+    if (!obj.material || obj.material.visible === false) return;
+    if (!obj.geometry || !obj.geometry.attributes || !obj.geometry.attributes.uv) return;
+    const key = obj.material.uuid;
+    if (!buckets.has(key)) buckets.set(key, { mat: obj.material, list: [], objs: [] });
+    const b = buckets.get(key);
+    const geo = obj.geometry.clone();
+    geo.clearGroups();
+    const m = new THREE.Matrix4().multiplyMatrices(invRoot, obj.matrixWorld);
+    geo.applyMatrix4(m);
+    b.list.push(geo); b.objs.push(obj);
+  });
+  for (const b of buckets.values()) {
+    let merged = null;
+    try { merged = mergeGeometries(b.list, false); } catch (err) { merged = null; }
+    if (!merged) { b.list.forEach(g => g.dispose()); continue; }
+    const mesh = new THREE.Mesh(merged, b.mat);
+    mesh.castShadow = false; mesh.receiveShadow = false;
+    mesh.matrixAutoUpdate = false; mesh.updateMatrix();
+    if (id) tagPick(mesh, id);
+    root.add(mesh);
+    for (const o of b.objs) if (o.parent) o.parent.remove(o);
+    b.list.forEach(g => g.dispose());
+  }
+}
+
+/* 可进入建筑的碰撞判定：footprint 内仅允许室内/门洞走廊/庭院，另叠加家具障碍 */
+function enterableBlocked(x, z, pad, en) {
+  const f = en.foot;
+  if (!f) return false;
+  if (x < f.x0 - pad || x > f.x1 + pad || z < f.z0 - pad || z > f.z1 + pad) return false;
+  if (en.hard) {
+    for (const r of en.hard) {
+      if (x > r.x0 - pad && x < r.x1 + pad && z > r.z0 - pad && z < r.z1 + pad) return true;
+    }
+  }
+  if (en.allowed) {
+    for (const r of en.allowed) {
+      const okX0 = r.x0 === -Infinity || x >= r.x0 + pad;
+      const okX1 = r.x1 === Infinity || x <= r.x1 - pad;
+      const okZ0 = r.z0 === -Infinity || z >= r.z0 + pad;
+      const okZ1 = r.z1 === Infinity || z <= r.z1 - pad;
+      if (okX0 && okX1 && okZ0 && okZ1) return false;
+    }
+  }
+  return true;
+}
+function attachEnterableSolids() {
+  for (const ex of EXCL) {
+    if (ex.r || ex.gate) continue;
+    for (const en of ENTERABLE_BUILDINGS) {
+      if (en.ex) continue;
+      if (Math.abs(en.anchor.x - ex.x) < 1.2 && Math.abs(en.anchor.z - ex.z) < 1.2) {
+        en.ex = ex;
+        en.foot = en.footOverride
+          ? { ...en.footOverride }
+          : { x0: ex.x - ex.w / 2 - 0.15, x1: ex.x + ex.w / 2 + 0.15, z0: ex.z - ex.d / 2 - 0.15, z1: ex.z + ex.d / 2 + 0.15 };
+        ex.enter = en;
+        break;
+      }
+    }
+  }
+}
+function gameFloorZoneY(x, z) {
+  let h = 0;
+  for (const en of ENTERABLE_BUILDINGS) {
+    if (!en.floorAt) continue;
+    if (en.solidRef && en.solidRef.destroyed) continue;
+    const fy = en.floorAt(x, z);
+    if (fy != null && fy > h) h = fy;
+  }
+  return h;
+}
+
+/* ------------------------------ 室内通用家具部件 ------------------------------ */
+function iPlant(parent, x, y, z, s = 1) {
+  const pot = iMat('#cfc7b8', 0.72);
+  iCyl(parent, 0.62 * s, 0.58 * s, x, y + 0.29 * s, z, pot, true);
+  iCyl(parent, 0.54 * s, 0.08 * s, x, y + 0.585 * s, z, iMat('#544334', 0.96));
+  iCyl(parent, 0.07 * s, 0.85 * s, x, y + 1.0 * s, z, iMat('#4d3d2b', 0.92));
+  const g1 = iMat('#3a7748', 0.88), g2 = iMat('#4f9459', 0.85), g3 = iMat('#2d633c', 0.9);
+  iSph(parent, 0.92 * s, 0.62 * s, 0.88 * s, x - 0.12 * s, y + 1.42 * s, z, g1);
+  iSph(parent, 0.78 * s, 0.56 * s, 0.8 * s, x + 0.22 * s, y + 1.56 * s, z + 0.08 * s, g2);
+  iSph(parent, 0.74 * s, 0.52 * s, 0.72 * s, x - 0.05 * s, y + 1.72 * s, z - 0.22 * s, g3);
+  iSph(parent, 0.6 * s, 0.46 * s, 0.64 * s, x + 0.05 * s, y + 1.86 * s, z + 0.16 * s, g2);
+}
+function iBench(parent, x, y, z, len = 2.2, alongX = true, face = 1, woodHex = '#8d603b', metalHex = '#3c4345') {
+  const wood = iMat(woodHex, 0.78), metal = iMat(metalHex, 0.45, 0.45);
+  if (alongX) {
+    iBox(parent, len, 0.09, 0.52, x, y + 0.46, z, wood);
+    iBox(parent, len, 0.5, 0.09, x, y + 0.76, z - face * 0.23, wood);
+    for (const sx of [-1, 1]) iBox(parent, 0.08, 0.46, 0.46, x + sx * (len / 2 - 0.16), y + 0.23, z, metal);
+  } else {
+    iBox(parent, 0.52, 0.09, len, x, y + 0.46, z, wood);
+    iBox(parent, 0.09, 0.5, len, x - face * 0.23, y + 0.76, z, wood);
+    for (const sz of [-1, 1]) iBox(parent, 0.46, 0.46, 0.08, x, y + 0.23, z + sz * (len / 2 - 0.16), metal);
+  }
+}
+function iSofa(parent, x, y, z, len = 2.6, alongX = true, hex = '#466674', face = 1) {
+  const body = iMat(hex, 0.92), leg = iMat('#3c3a36', 0.5, 0.3);
+  if (alongX) {
+    iBox(parent, len, 0.4, 0.82, x, y + 0.34, z, body);
+    iBox(parent, len, 0.52, 0.2, x, y + 0.7, z - face * 0.33, body);
+    for (const sx of [-1, 1]) iBox(parent, 0.2, 0.52, 0.84, x + sx * (len / 2 - 0.1), y + 0.54, z, body);
+    for (const sx of [-1, 1]) iBox(parent, len / 2 - 0.3, 0.12, 0.56, x + sx * (len / 4), y + 0.6, z + face * 0.07, iMat('#57798a', 0.92));
+  } else {
+    iBox(parent, 0.82, 0.4, len, x, y + 0.34, z, body);
+    iBox(parent, 0.2, 0.52, len, x - face * 0.33, y + 0.7, z, body);
+    for (const sz of [-1, 1]) iBox(parent, 0.84, 0.52, 0.2, x, y + 0.54, z + sz * (len / 2 - 0.1), body);
+    for (const sz of [-1, 1]) iBox(parent, 0.56, 0.12, len / 2 - 0.3, x + face * 0.07, y + 0.6, z + sz * (len / 4), iMat('#57798a', 0.92));
+  }
+  for (const sx of [-1, 1]) iBox(parent, 0.1, 0.15, 0.1, x + (alongX ? sx * (len / 2 - 0.14) : 0.3), y + 0.075, z + (alongX ? 0.3 : sx * (len / 2 - 0.14)), leg);
+}
+function iChair(parent, x, y, z, bx, bz, seatHex = '#3f5d55') {
+  const seat = iMat(seatHex, 0.86), metal = iMat('#3d4345', 0.5, 0.45);
+  iBox(parent, 0.46, 0.07, 0.46, x, y + 0.46, z, seat);
+  iBox(parent, 0.44, 0.48, 0.06, x + bx * 0.21, y + 0.72, z + bz * 0.21, seat);
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) iBox(parent, 0.045, 0.45, 0.045, x + sx * 0.19, y + 0.225, z + sz * 0.19, metal);
+}
+function iTable(parent, x, y, z, w, d, topHex = '#a87645', h = 0.76) {
+  const top = iMat(topHex, 0.62), leg = iMat('#3c4143', 0.45, 0.4);
+  iBox(parent, w, 0.07, d, x, y + h, z, top);
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) iBox(parent, 0.07, h, 0.07, x + sx * (w / 2 - 0.1), y + h / 2, z + sz * (d / 2 - 0.1), leg);
+}
+function iStool(parent, x, y, z, seatHex = '#d4a25e') {
+  iCyl(parent, 0.38, 0.07, x, y + 0.46, z, iMat(seatHex, 0.66), true);
+  iCyl(parent, 0.08, 0.43, x, y + 0.215, z, iMat('#3f4446', 0.45, 0.45));
+  iCyl(parent, 0.34, 0.04, x, y + 0.02, z, iMat('#3f4446', 0.45, 0.45));
+}
+function iShelf(parent, x, y, z, w, d, h, alongX = true, face = 1) {
+  const wood = iMat('#6a4a2f', 0.82, 0.04);
+  if (alongX) {
+    iBox(parent, w, h, d, x, y + h / 2, z, wood);
+    iPlane(parent, w - 0.12, h - 0.12, x, y + h / 2, z + face * (d / 2 + 0.015), getBooksMat(), face > 0 ? 0 : Math.PI);
+  } else {
+    iBox(parent, d, h, w, x, y + h / 2, z, wood);
+    iPlane(parent, w - 0.12, h - 0.12, x + face * (d / 2 + 0.015), y + h / 2, z, getBooksMat(), face > 0 ? Math.PI / 2 : -Math.PI / 2);
+  }
+}
+function iDesk(parent, x, y, z, w, d, accentHex = '#3c6d5b', face = 1) {
+  const wood = iMat('#875c39', 0.72), top = iMat('#ded6c5', 0.36), accent = iMat(accentHex, 0.6);
+  const bodyH = 1.02;
+  iBox(parent, w, bodyH, d, x, y + bodyH / 2, z, wood);
+  iBox(parent, w + 0.24, 0.09, d + 0.24, x, y + bodyH + 0.045, z, top);
+  iBox(parent, w - 0.3, 0.5, 0.05, x, y + 0.55, z + face * (d / 2 + 0.03), accent);
+  iBox(parent, w * 0.52, 0.16, 0.07, x, y + 0.55, z + face * (d / 2 + 0.06), iMat('#f3e7c8', 0.6, 0, 0.5));
+  // 台面显示器与台牌
+  iBox(parent, 0.62, 0.44, 0.06, x - w * 0.22, y + bodyH + 0.45, z - face * 0.06, iMat('#232a2c', 0.4, 0.35));
+  iBox(parent, 0.54, 0.34, 0.02, x - w * 0.22, y + bodyH + 0.45, z - face * 0.02, iGlow('#c7e2ef'));
+  iBox(parent, 0.08, 0.22, 0.08, x - w * 0.22, y + bodyH + 0.18, z - face * 0.06, iMat('#232a2c', 0.4, 0.35));
+  iBox(parent, 0.5, 0.22, 0.14, x + w * 0.2, y + bodyH + 0.2, z + face * 0.08, iMat('#e9e2d1', 0.6));
+}
+function iElevator(parent, x, y, z, face, alongX = true, label = '电梯') {
+  const frame = iMat('#4d5558', 0.4, 0.55), door = iMat('#aeb5b9', 0.34, 0.65), glow = iGlow('#ffd58a');
+  const dw = 1.9, dh = 2.35;
+  if (alongX) {
+    iBox(parent, dw + 0.36, dh + 0.3, 0.14, x, y + (dh + 0.3) / 2, z + face * 0.05, frame);
+    iBox(parent, dw / 2 - 0.03, dh, 0.07, x - dw / 4, y + dh / 2, z + face * 0.13, door);
+    iBox(parent, dw / 2 - 0.03, dh, 0.07, x + dw / 4, y + dh / 2, z + face * 0.13, door);
+    iBox(parent, 0.85, 0.24, 0.05, x, y + dh + 0.45, z + face * 0.08, iMat('#26302f', 0.4, 0.3));
+    iBox(parent, 0.3, 0.11, 0.04, x, y + dh + 0.45, z + face * 0.11, glow);
+    iPlane(parent, 1.0, 0.28, x, y + 1.45, z + face * 0.15, getSignMat(label, '', { w: 300, h: 90 }), face > 0 ? 0 : Math.PI);
+  } else {
+    iBox(parent, 0.14, dh + 0.3, dw + 0.36, x + face * 0.05, y + (dh + 0.3) / 2, z, frame);
+    iBox(parent, 0.07, dh, dw / 2 - 0.03, x + face * 0.13, y + dh / 2, z - dw / 4, door);
+    iBox(parent, 0.07, dh, dw / 2 - 0.03, x + face * 0.13, y + dh / 2, z + dw / 4, door);
+    iBox(parent, 0.05, 0.24, 0.85, x + face * 0.08, y + dh + 0.45, z, iMat('#26302f', 0.4, 0.3));
+    iBox(parent, 0.04, 0.11, 0.3, x + face * 0.11, y + dh + 0.45, z, glow);
+    iPlane(parent, 1.0, 0.28, x + face * 0.15, y + 1.45, z, getSignMat(label, '', { w: 300, h: 90 }), face > 0 ? Math.PI / 2 : -Math.PI / 2);
+  }
+}
+function iWindow(parent, x, y, z, w, h, axis, faceDir) {
+  const mat = getInteriorWindowMat();
+  const frame = iMat('#3b4243', 0.5, 0.35);
+  if (axis === 'x') {
+    iPlane(parent, w, h, x, y, z, mat, faceDir > 0 ? 0 : Math.PI);
+    iBox(parent, w + 0.3, 0.12, 0.15, x, y + h / 2 + 0.06, z, frame);
+    iBox(parent, w + 0.3, 0.12, 0.15, x, y - h / 2 - 0.06, z, frame);
+    iBox(parent, 0.14, h + 0.24, 0.15, x - w / 2 - 0.06, y, z, frame);
+    iBox(parent, 0.14, h + 0.24, 0.15, x + w / 2 + 0.06, y, z, frame);
+    iBox(parent, w + 0.44, 0.09, 0.28, x, y - h / 2 - 0.15, z, iMat('#ded8c9', 0.5));
+  } else {
+    iPlane(parent, w, h, x, y, z, mat, faceDir > 0 ? Math.PI / 2 : -Math.PI / 2);
+    iBox(parent, 0.15, 0.12, w + 0.3, x, y + h / 2 + 0.06, z, frame);
+    iBox(parent, 0.15, 0.12, w + 0.3, x, y - h / 2 - 0.06, z, frame);
+    iBox(parent, 0.15, h + 0.24, 0.14, x, y, z - w / 2 - 0.06, frame);
+    iBox(parent, 0.15, h + 0.24, 0.14, x, y, z + w / 2 + 0.06, frame);
+    iBox(parent, 0.28, 0.09, w + 0.44, x, y - h / 2 - 0.15, z, iMat('#ded8c9', 0.5));
+  }
+}
+function iVending(parent, x, y, z, face, colorHex = '#b63f32') {
+  const body = iMat(colorHex, 0.55, 0.25), dark = iMat('#242b2d', 0.4, 0.3);
+  iBox(parent, 1.0, 2.05, 0.8, x, y + 1.025, z, body);
+  const fx = x + (face === 1 ? 0.41 : face === -1 ? -0.41 : 0), fz = z + (face === 2 ? 0.41 : face === -2 ? -0.41 : 0);
+  if (face === 1 || face === -1) {
+    iBox(parent, 0.04, 1.0, 0.66, fx, y + 1.35, z, iGlow('#e9f6ff'));
+    for (let r = 0; r < 3; r++) iBox(parent, 0.05, 0.06, 0.6, fx, y + 1.02 + r * 0.3, z, dark);
+    iBox(parent, 0.05, 0.28, 0.56, fx, y + 0.36, z, dark);
+  } else {
+    iBox(parent, 0.66, 1.0, 0.04, x, y + 1.35, fz, iGlow('#e9f6ff'));
+    for (let r = 0; r < 3; r++) iBox(parent, 0.6, 0.06, 0.05, x, y + 1.02 + r * 0.3, fz, dark);
+    iBox(parent, 0.56, 0.28, 0.05, x, y + 0.36, fz, dark);
+  }
+}
+function iBoard(parent, x, y, z, w, h, face, variant = 0, axis = null) {
+  const frame = iMat('#5b4a38', 0.75);
+  const mat = getPosterMats()[variant % 3];
+  if (axis === 'z') {
+    iBox(parent, 0.08, h + 0.16, w + 0.16, x, y, z, frame);
+    iPlane(parent, w, h, x + face * 0.05, y, z, mat, face > 0 ? Math.PI / 2 : -Math.PI / 2);
+  } else {
+    iBox(parent, w + 0.16, h + 0.16, 0.08, x, y, z, frame);
+    iPlane(parent, w, h, x, y, z + face * 0.05, mat, face > 0 ? 0 : Math.PI);
+  }
+}
+function iFeatureWall(parent, x, y, z, w, h, axis, face, accentHex = '#3c6d5b') {
+  const wood = iMat('#7c5437', 0.76), dark = iMat('#4a3323', 0.8);
+  if (axis === 'z') {
+    iBox(parent, 0.16, h, w, x, y + h / 2, z, wood);
+    for (let i = 0; i < Math.max(3, Math.round(w / 0.55)); i++) {
+      iBox(parent, 0.08, h - 0.2, 0.1, x + face * 0.1, y + h / 2, z - w / 2 + 0.28 + i * ((w - 0.56) / (Math.max(3, Math.round(w / 0.55)) - 1)), dark);
+    }
+    iBox(parent, 0.2, 0.16, w + 0.2, x + face * 0.06, y + h + 0.06, z, iMat(accentHex, 0.6));
+  } else {
+    iBox(parent, w, h, 0.16, x, y + h / 2, z, wood);
+    for (let i = 0; i < Math.max(3, Math.round(w / 0.55)); i++) {
+      iBox(parent, 0.1, h - 0.2, 0.08, x - w / 2 + 0.28 + i * ((w - 0.56) / (Math.max(3, Math.round(w / 0.55)) - 1)), y + h / 2, z + face * 0.1, dark);
+    }
+    iBox(parent, w + 0.2, 0.16, 0.2, x, y + h + 0.06, z + face * 0.06, iMat(accentHex, 0.6));
+  }
+}
+function iClassroomDoor(parent, x, y, z, face, label, accentHex = '#3c6d5b') {
+  const wood = iMat('#7b5233', 0.7), frame = iMat('#3c3c38', 0.5, 0.3), metal = iMat('#c5b382', 0.4, 0.5);
+  iBox(parent, 1.15, 2.3, 0.1, x, y + 1.15, z + face * 0.04, frame);
+  iBox(parent, 0.98, 2.16, 0.08, x, y + 1.08, z + face * 0.1, wood);
+  iBox(parent, 0.68, 0.5, 0.03, x, y + 1.62, z + face * 0.15, iGlow('#f2dfb4'));
+  iCyl(parent, 0.06, 0.26, x + 0.34, y + 1.02, z + face * 0.16, metal);
+  iPlane(parent, 0.82, 0.24, x, y + 2.58, z + face * 0.08, getSignMat(label, '', { w: 280, h: 86, bg1: accentHex, bg2: '#20322b' }), face > 0 ? 0 : Math.PI);
+}
+
+/* 房间外壳：地面、天花、内墙、门洞与门套；glassWalls=true 时外墙改为通透玻璃幕墙 */
+function buildRoomShell(room, o) {
+  const { x, z, w, d } = o;
+  const t = 0.55;
+  const baseY = o.baseY || 0;
+  const fy = baseY + 0.12;
+  const doorSide = o.doorSide || 'south';
+  const doorW = o.doorW || 4.4;
+  const doorH = o.doorH || 3.35;
+  const styleCeil = o.ceilH || clamp(((o.h || 16) / (o.floors || 4)) - 0.35, 3.5, 5.2);
+  const ceilH = Math.max(styleCeil, doorH + 0.75);
+  const cy = baseY + ceilH;
+  const x0 = o.x - o.w / 2 + t, x1 = o.x + o.w / 2 - t;
+  const z0 = o.z - o.d / 2 + t, z1 = o.z + o.d / 2 - t;
+  const dx = o.doorX != null ? o.doorX : o.x;
+  const dz = o.doorZ != null ? o.doorZ : o.z;
+  const seed = o.seed || 1;
+  const floorKind = o.floorKind || (o.style === 'canteen' ? 'tile' : o.style === 'admin' ? 'stone' : o.theme === 'engtrain' ? 'epoxy' : 'terrazzo');
+  const floorMat = getInteriorFloorMat(floorKind, o.w, o.d);
+  const wallMat = iMat(o.wallColor || '#ede8dc', 0.92, 0.01, 0.2);
+  const ceilMat = iMat('#f4f1e8', 0.9, 0.01, 0.22);
+  const trimMat = iMat(o.trimColor || '#8a6a48', 0.75, 0.05, 0.08);
+  const accentHex = o.accent || '#3c6d5b';
+  const accentMatI = iMat(accentHex, 0.62, 0.05, 0.1);
+  const glassWalls = !!o.glassWalls;
+  const glassMat = glassWalls ? new THREE.MeshStandardMaterial({
+    color: '#5b93b1', roughness: 0.12, metalness: 0.36, transparent: true, opacity: 0.34,
+    side: THREE.DoubleSide, depthWrite: false, emissive: '#34536a', emissiveIntensity: 0.22
+  }) : null;
+  const wallBaseY = fy - 0.04;
+  const wallMidY = (fy + cy) / 2;
+  const wallH = cy - fy + 0.16;
+
+  // 地面与天花
+  iBox(room, o.w - 0.5, 0.12, o.d - 0.5, o.x, fy - 0.06, o.z, floorMat);
+  iBox(room, o.w - 0.4, 0.16, o.d - 0.4, o.x, cy + 0.08, o.z, ceilMat);
+
+  // 墙体：back / left / right / front（留门洞）
+  const addWallX = (len, cx, cz, h, yc, mat, th = 0.14) => iBox(room, len, h, th, cx, yc, cz, mat);
+  const addWallZ = (len, cx, cz, h, yc, mat, th = 0.14) => iBox(room, th, h, len, cx, yc, cz, mat);
+  const wm = glassWalls ? glassMat : wallMat;
+  if (doorSide === 'south' || doorSide === 'north') {
+    const frontZ = doorSide === 'south' ? z + o.d / 2 - t : z - o.d / 2 + t;
+    const backZ = doorSide === 'south' ? z - o.d / 2 + t : z + o.d / 2 - t;
+    const frontOuter = frontZ + (doorSide === 'south' ? 0.07 : -0.07);
+    const backOuter = backZ + (doorSide === 'south' ? -0.07 : 0.07);
+    addWallX(x1 - x0 + 0.3, (x0 + x1) / 2, backOuter, wallH, wallMidY, wm);
+    addWallZ(z1 - z0 + 0.3, x0 - 0.07, (z0 + z1) / 2, wallH, wallMidY, wm);
+    addWallZ(z1 - z0 + 0.3, x1 + 0.07, (z0 + z1) / 2, wallH, wallMidY, wm);
+    const dl = dx - doorW / 2, dr = dx + doorW / 2;
+    if (dl - x0 > 0.05) addWallX(dl - x0, (x0 + dl) / 2, frontOuter, wallH, wallMidY, wm);
+    if (x1 - dr > 0.05) addWallX(x1 - dr, (dr + x1) / 2, frontOuter, wallH, wallMidY, wm);
+    const lintelH = Math.max(0.12, cy - (fy + doorH));
+    addWallX(doorW, dx, frontOuter, lintelH, fy + doorH + lintelH / 2, wm);
+    // 踢脚线与腰线（实体墙）
+    if (!glassWalls) {
+      iBox(room, x1 - x0, 0.28, 0.06, (x0 + x1) / 2, fy + 0.14, backZ + (doorSide === 'south' ? 0.04 : -0.04), trimMat);
+      iBox(room, 0.06, 0.28, z1 - z0, x0 + 0.04, fy + 0.14, (z0 + z1) / 2, trimMat);
+      iBox(room, 0.06, 0.28, z1 - z0, x1 - 0.04, fy + 0.14, (z0 + z1) / 2, trimMat);
+      iBox(room, x1 - x0, 0.09, 0.09, (x0 + x1) / 2, cy - 0.12, backZ + (doorSide === 'south' ? 0.07 : -0.07), trimMat);
+    }
+    // 门套
+    const zP = (frontZ + (z + (doorSide === 'south' ? 1 : -1) * o.d / 2)) / 2;
+    const portalMat = iMat('#393d3c', 0.48, 0.35, 0.05);
+    for (const sx of [-1, 1]) iBox(room, 0.26, doorH, 0.78, dx + sx * (doorW / 2 - 0.13), fy + doorH / 2, zP, portalMat);
+    iBox(room, doorW, 0.26, 0.78, dx, fy + doorH - 0.13, zP, portalMat);
+    iBox(room, doorW, 0.08, 0.86, dx, fy + doorH - 0.30, zP, accentMatI);
+    // 入口地垫
+    const matZ = doorSide === 'south' ? z1 - 1.15 : z0 + 1.15;
+    iBox(room, doorW - 0.5, 0.03, 1.7, dx, fy + 0.015, matZ, iMat('#5a6260', 0.96, 0, 0.05));
+  } else {
+    const frontX = doorSide === 'east' ? x + o.w / 2 - t : x - o.w / 2 + t;
+    const backX = doorSide === 'east' ? x - o.w / 2 + t : x + o.w / 2 - t;
+    const frontOuter = frontX + (doorSide === 'east' ? 0.07 : -0.07);
+    const backOuter = backX + (doorSide === 'east' ? -0.07 : 0.07);
+    addWallZ(z1 - z0 + 0.3, backOuter, (z0 + z1) / 2, wallH, wallMidY, wm);
+    addWallX(x1 - x0 + 0.3, (x0 + x1) / 2, z0 - 0.07, wallH, wallMidY, wm);
+    addWallX(x1 - x0 + 0.3, (x0 + x1) / 2, z1 + 0.07, wallH, wallMidY, wm);
+    const dl = dz - doorW / 2, dr = dz + doorW / 2;
+    if (dl - z0 > 0.05) addWallZ(dl - z0, frontOuter, (z0 + dl) / 2, wallH, wallMidY, wm);
+    if (z1 - dr > 0.05) addWallZ(z1 - dr, frontOuter, (dr + z1) / 2, wallH, wallMidY, wm);
+    const lintelH = Math.max(0.12, cy - (fy + doorH));
+    addWallZ(doorW, frontOuter, dz, lintelH, fy + doorH + lintelH / 2, wm);
+    if (!glassWalls) {
+      iBox(room, 0.06, 0.28, z1 - z0, backX + (doorSide === 'east' ? 0.04 : -0.04), fy + 0.14, (z0 + z1) / 2, trimMat);
+      iBox(room, x1 - x0, 0.28, 0.06, (x0 + x1) / 2, fy + 0.14, z0 + 0.04, trimMat);
+      iBox(room, x1 - x0, 0.28, 0.06, (x0 + x1) / 2, fy + 0.14, z1 - 0.04, trimMat);
+      iBox(room, 0.09, 0.09, z1 - z0, backX + (doorSide === 'east' ? 0.07 : -0.07), cy - 0.12, (z0 + z1) / 2, trimMat);
+    }
+    const xP = (frontX + (x + (doorSide === 'east' ? 1 : -1) * o.w / 2)) / 2;
+    const portalMat = iMat('#393d3c', 0.48, 0.35, 0.05);
+    for (const sz of [-1, 1]) iBox(room, 0.78, doorH, 0.26, xP, fy + doorH / 2, dz + sz * (doorW / 2 - 0.13), portalMat);
+    iBox(room, 0.78, 0.26, doorW, xP, fy + doorH - 0.13, dz, portalMat);
+    iBox(room, 0.86, 0.08, doorW, xP, fy + doorH - 0.30, dz, accentMatI);
+    const matX = doorSide === 'east' ? x1 - 1.15 : x0 + 1.15;
+    iBox(room, 1.7, 0.03, doorW - 0.5, matX, fy + 0.015, dz, iMat('#5a6260', 0.96, 0, 0.05));
+  }
+  if (glassWalls) {
+    // 玻璃幕墙的白色竖梃与横梁
+    const white = iMat('#e9e7e1', 0.6, 0.05, 0.14), dark = iMat('#3d4547', 0.45, 0.45);
+    const gx0 = x0, gx1 = x1, gz0 = z0, gz1 = z1;
+    const mull = 0.2;
+    if (doorSide === 'south' || doorSide === 'north') {
+      const fz = doorSide === 'south' ? (z + o.d / 2 - t + 0.07) : (z - o.d / 2 + t - 0.07);
+      const bz = doorSide === 'south' ? (z - o.d / 2 + t - 0.07) : (z + o.d / 2 - t + 0.07);
+      const nz = Math.max(3, Math.round((gz1 - gz0) / 4.2));
+      for (let i = 0; i <= nz; i++) {
+        const zz = gz0 + (gz1 - gz0) * i / nz;
+        for (const xx of [gx0, gx1]) iBox(room, mull, wallH, mull, xx, wallMidY, zz, white);
+      }
+      for (let i = 0; i <= nz; i++) {
+        const zz = fz;
+        const xx = gx0 + (gx1 - gx0) * i / nz;
+        if (Math.abs(xx - dx) > doorW / 2 - 0.4) iBox(room, mull, wallH, mull, xx, wallMidY, zz, white);
+      }
+      for (let i = 0; i <= nz; i++) {
+        const xx = gx0 + (gx1 - gx0) * i / nz;
+        iBox(room, mull, wallH, mull, xx, wallMidY, bz, white);
+      }
+      for (const yy of [fy, fy + doorH + 0.25, cy - 0.15]) {
+        iBox(room, gx1 - gx0 + 0.3, 0.26, 0.25, (gx0 + gx1) / 2, yy, fz, white);
+        iBox(room, gx1 - gx0 + 0.3, 0.26, 0.25, (gx0 + gx1) / 2, yy, bz, white);
+      }
+      for (const sx of [gx0, gx1]) iBox(room, 0.34, wallH, 0.34, sx, wallMidY, gz0, white), iBox(room, 0.34, wallH, 0.34, sx, wallMidY, gz1, white);
+      // 门两侧的玻璃门扇框
+      for (const sx of [-1, 1]) iBox(room, 0.11, doorH, 0.16, dx + sx * (doorW / 2 - 0.12), fy + doorH / 2, fz, dark);
+      iBox(room, doorW, 0.12, 0.16, dx, fy + doorH, fz, dark);
+    } else {
+      const fx = doorSide === 'east' ? (x + o.w / 2 - t + 0.07) : (x - o.w / 2 + t - 0.07);
+      const bx = doorSide === 'east' ? (x - o.w / 2 + t - 0.07) : (x + o.w / 2 - t + 0.07);
+      const nz = Math.max(3, Math.round((gz1 - gz0) / 4.2));
+      for (let i = 0; i <= nz; i++) {
+        const zz = gz0 + (gz1 - gz0) * i / nz;
+        for (const xx of [fx, bx]) if (Math.abs(zz - dz) > doorW / 2 - 0.4 || xx === bx) iBox(room, mull, wallH, mull, xx, wallMidY, zz, white);
+      }
+      const nxm = Math.max(3, Math.round((gx1 - gx0) / 4.2));
+      for (const zz of [gz0, gz1]) {
+        for (let i = 0; i <= nxm; i++) {
+          const xx = gx0 + (gx1 - gx0) * i / nxm;
+          iBox(room, mull, wallH, mull, xx, wallMidY, zz, white);
+        }
+      }
+      for (const yy of [fy, fy + doorH + 0.25, cy - 0.15]) {
+        iBox(room, 0.25, 0.26, gz1 - gz0 + 0.3, fx, yy, (gz0 + gz1) / 2, white);
+        iBox(room, 0.25, 0.26, gz1 - gz0 + 0.3, bx, yy, (gz0 + gz1) / 2, white);
+      }
+      for (const sz of [gz0, gz1]) iBox(room, 0.34, wallH, 0.34, gx0, wallMidY, sz, white), iBox(room, 0.34, wallH, 0.34, gx1, wallMidY, sz, white);
+      for (const sz of [-1, 1]) iBox(room, 0.16, doorH, 0.11, fx, fy + doorH / 2, dz + sz * (doorW / 2 - 0.12), dark);
+      iBox(room, 0.16, 0.12, doorW, fx, fy + doorH, dz, dark);
+    }
+  }
+  return { o, t, baseY, fy, cy, ceilH, x0, x1, z0, z1, dx, dz, doorSide, doorW, doorH, accentHex, accentMatI, wallMat, ceilMat, trimMat, seed, glassWalls };
+}
+
+/* 天花板灯带 */
+function addCeilingLights(room, c, opt = {}) {
+  const spanX = c.x1 - c.x0, spanZ = c.z1 - c.z0;
+  const cols = clamp(Math.round(spanX / 6.4), 2, 7);
+  const rows = clamp(Math.round(spanZ / 6.4), 1, 7);
+  const housing = iMat('#d5d2c8', 0.6, 0.1, 0.18);
+  const lamp = iGlow(opt.color || '#fff2d2');
+  const alongX = spanX >= spanZ;
+  for (let r = 0; r < rows; r++) for (let k = 0; k < cols; k++) {
+    const px = c.x0 + spanX * (k + 0.5) / cols;
+    const pz = c.z0 + spanZ * (r + 0.5) / rows;
+    if (alongX) {
+      iBox(room, 1.7, 0.07, 0.46, px, c.cy - 0.05, pz, housing);
+      iBox(room, 1.5, 0.04, 0.3, px, c.cy - 0.095, pz, lamp);
+    } else {
+      iBox(room, 0.46, 0.07, 1.7, px, c.cy - 0.05, pz, housing);
+      iBox(room, 0.3, 0.04, 1.5, px, c.cy - 0.095, pz, lamp);
+    }
+  }
+  // 四周暗藏灯带
+  const cove = iGlow('#ffe9bd');
+  const m = 0.45;
+  iBox(room, spanX - 1.4, 0.035, 0.1, (c.x0 + c.x1) / 2, c.cy - 0.11, c.z0 + m, cove);
+  iBox(room, spanX - 1.4, 0.035, 0.1, (c.x0 + c.x1) / 2, c.cy - 0.11, c.z1 - m, cove);
+  iBox(room, 0.1, 0.035, spanZ - 1.4, c.x0 + m, c.cy - 0.11, (c.z0 + c.z1) / 2, cove);
+  iBox(room, 0.1, 0.035, spanZ - 1.4, c.x1 - m, c.cy - 0.11, (c.z0 + c.z1) / 2, cove);
+}
+
+/* 展台与模型（实验室 / 工程训练中心 / 图书馆） */
+function iPedestal(room, x, z, fy, kind, accentHex = '#3a6f85') {
+  const base = iMat('#d9d4c8', 0.55, 0.05, 0.12), top = iMat('#5d5f5d', 0.5, 0.2, 0.08);
+  iBox(room, 1.25, 0.92, 1.25, x, fy + 0.46, z, base);
+  iBox(room, 1.4, 0.09, 1.4, x, fy + 0.965, z, top);
+  iBox(room, 0.9, 0.18, 0.04, x, fy + 0.64, z + 0.64, iMat(accentHex, 0.55, 0.05, 0.1));
+  const y0 = fy + 1.01;
+  if (kind === 'rover') {
+    const body = iMat('#d6d2c7', 0.5, 0.35, 0.08), dark = iMat('#2c3234', 0.45, 0.4), orange = iMat('#d07a3a', 0.55, 0.2, 0.08);
+    iBox(room, 0.78, 0.18, 0.52, x, y0 + 0.34, z, body);
+    iBox(room, 0.5, 0.12, 0.4, x - 0.05, y0 + 0.49, z, orange);
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) iCyl(room, 0.24, 0.13, x + sx * 0.33, y0 + 0.17, z + sz * 0.25, dark, true, Math.PI / 2, 0);
+    iCyl(room, 0.05, 0.5, x + 0.18, y0 + 0.78, z, dark);
+    iBox(room, 0.2, 0.12, 0.16, x + 0.18, y0 + 1.06, z, iMat('#e6e0d2', 0.5));
+    iCyl(room, 0.08, 0.05, x + 0.18, y0 + 1.15, z, iMat('#2a6f91', 0.4, 0.3));
+  } else if (kind === 'printer') {
+    const frame = iMat('#3b4143', 0.45, 0.55), plate = iMat('#c9a24f', 0.5, 0.3), white = iMat('#eeeae0', 0.6);
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) iBox(room, 0.06, 0.72, 0.06, x + sx * 0.33, y0 + 0.36, z + sz * 0.28, frame);
+    for (const sz of [-1, 1]) iBox(room, 0.7, 0.06, 0.06, x, y0 + 0.72, z + sz * 0.28, frame);
+    for (const sx of [-1, 1]) iBox(room, 0.06, 0.06, 0.6, x + sx * 0.33, y0 + 0.72, z, frame);
+    iBox(room, 0.52, 0.05, 0.46, x, y0 + 0.14, z, plate);
+    iBox(room, 0.16, 0.14, 0.16, x, y0 + 0.54, z, white);
+    iCyl(room, 0.06, 0.1, x, y0 + 0.44, z, iMat('#c34a2c', 0.5, 0.2));
+    iBox(room, 0.2, 0.18, 0.32, x, y0 + 0.18, z, white);
+  } else if (kind === 'arm') {
+    const orange = iMat('#d17c35', 0.52, 0.25, 0.08), dark = iMat('#33393b', 0.45, 0.45);
+    iCyl(room, 0.36, 0.2, x, y0 + 0.1, z, dark, true);
+    iCyl(room, 0.22, 0.22, x, y0 + 0.3, z, orange, true);
+    iBox(room, 0.16, 0.5, 0.18, x + 0.13, y0 + 0.62, z, orange, 0);
+    iBox(room, 0.15, 0.46, 0.16, x - 0.02, y0 + 0.94, z + 0.13, orange);
+    iCyl(room, 0.09, 0.18, x + 0.13, y0 + 0.5, z, dark, true, Math.PI / 2, 0);
+    iBox(room, 0.12, 0.12, 0.2, x - 0.1, y0 + 1.12, z + 0.28, dark);
+  } else if (kind === 'drone') {
+    const white = iMat('#ece9e1', 0.5, 0.2, 0.08), dark = iMat('#2e3436', 0.45, 0.4), red = iMat('#b84933', 0.5, 0.2);
+    iBox(room, 0.36, 0.14, 0.5, x, y0 + 0.26, z, white);
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+      iBox(room, 0.5, 0.035, 0.05, x + sx * 0.25, y0 + 0.27, z + sz * 0.24, dark, sx * sz * 0.5);
+      iCyl(room, 0.3, 0.025, x + sx * 0.45, y0 + 0.33, z + sz * 0.42, iMat('#7f8b90', 0.35, 0.3));
+    }
+    iCyl(room, 0.12, 0.12, x, y0 + 0.14, z, red, true);
+    iBox(room, 0.16, 0.1, 0.16, x, y0 + 0.4, z - 0.14, dark);
+  } else if (kind === 'cnc') {
+    const body = iMat('#dfe2e0', 0.5, 0.3, 0.08), dark = iMat('#30383c', 0.45, 0.45), glass = iMat('#4e87a4', 0.2, 0.35, 0.1);
+    iBox(room, 1.05, 0.95, 0.78, x, y0 + 0.48, z, body);
+    iBox(room, 0.58, 0.52, 0.03, x - 0.15, y0 + 0.56, z + 0.4, glass);
+    iBox(room, 0.15, 0.68, 0.05, x + 0.43, y0 + 0.56, z + 0.41, dark);
+    iBox(room, 0.22, 0.3, 0.22, x + 0.05, y0 + 0.82, z + 0.1, dark);
+    iBox(room, 0.9, 0.08, 0.9, x, y0 + 0.03, z, dark);
+  }
+}
+function decorateCourtyard(room, o, obstacles) {
+  const cy = o.courtyard;
+  if (!cy) return;
+  const cx = cy.x, cz = cy.z;
+  const x0 = cx - cy.w / 2 + cy.wt, x1 = cx + cy.w / 2 - cy.wt;
+  const zMainFront = cy.mainZ + cy.wt / 2;
+  const zSouth = cz + cy.d / 2;
+  const cw = x1 - x0, cd = zSouth - zMainFront;
+  // 庭院石材铺装与草坪边带
+  iBox(room, cw - 0.4, 0.08, cd - 0.3, cx, 0.04, (zMainFront + zSouth) / 2, getInteriorFloorMat('stone', cw, cd));
+  iBox(room, cw - 0.4, 0.1, 1.4, cx, 0.05, zMainFront + 1.1, iMat('#7f9c6c', 0.95, 0, 0.06));
+  // 两侧花池与绿植
+  for (const sx of [-1, 1]) {
+    for (const zz of [zMainFront + cd * 0.32, zMainFront + cd * 0.68]) {
+      const px = cx + sx * (cw / 2 - 1.7), pz = zz;
+      iBox(room, 1.9, 0.5, 1.9, px, 0.25, pz, iMat('#cfc8ba', 0.82));
+      iBox(room, 1.7, 0.1, 1.7, px, 0.53, pz, iMat('#4e4334', 0.95));
+      iPlant(room, px, 0.5, pz, 1.05);
+      obstacles.push({ x0: px - 1.05, x1: px + 1.05, z0: pz - 1.05, z1: pz + 1.05 });
+    }
+  }
+  // 靠墙长椅
+  for (const sx of [-1, 1]) {
+    const bx = cx + sx * (cw / 2 - 0.75), bz = zMainFront + cd * 0.5;
+    iBench(room, bx, 0, bz, 2.4, false, -sx, '#8c623d');
+    obstacles.push({ x0: bx - 0.45, x1: bx + 0.45, z0: bz - 1.3, z1: bz + 1.3 });
+  }
+  // 靠主楼一侧入口标识
+  iSign(room, o.title || '', '庭院入口 · 一层大厅', 3.2, 0.52, cx, 3.78, zMainFront + 0.08, 0, { w: 512, h: 96 });
+}
+
+/* ------------------------------ 各类建筑内装 ------------------------------ */
+function decorateAcademic(room, c, o, obstacles) {
+  const { x0, x1, z0, z1, fy, cy, dx, doorSide, accentHex } = c;
+  const s = doorSide === 'south' ? 1 : -1;
+  const backZ = doorSide === 'south' ? z0 : z1;
+  const frontZ = doorSide === 'south' ? z1 : z0;
+  const spanX = x1 - x0, spanZ = z1 - z0;
+  const title = o.title || '教学楼';
+  const sub = o.subtitle || '共享学习空间 · 教学服务大厅';
+  const wallFace = -s; // 背面墙朝向室内的符号（南门时背墙朝 +Z）
+  const backFace = s > 0 ? 1 : -1;
+  // 木格栅主题墙 + 楼名
+  iFeatureWall(room, dx, fy + 0.45, backZ + backFace * 0.08, Math.min(6.6, spanX * 0.22), 2.7, 'x', backFace, accentHex);
+  iSign(room, title, sub, Math.min(5.6, spanX * 0.19), Math.min(1.55, spanX * 0.052), dx, fy + 2.12, backZ + backFace * 0.22, backFace > 0 ? 0 : Math.PI, { w: 640, h: 180 });
+  // 教室门
+  if (spanX > 40) {
+    const off = Math.min(spanX * 0.32, 18.2);
+    iClassroomDoor(room, dx - off, fy, backZ + backFace * 0.02, backFace, `${o.roomBase || 101} 教室`, accentHex);
+    iClassroomDoor(room, dx + off, fy, backZ + backFace * 0.02, backFace, `${(o.roomBase || 101) + 1} 教室`, accentHex);
+  }
+  // 咨询 / 值班台
+  const deskX = dx - Math.min(spanX * 0.24, 9.2);
+  const deskZ = frontZ - s * 3.7;
+  iDesk(room, deskX, fy, deskZ, 3.9, 1.1, accentHex, s);
+  obstacles.push({ x0: deskX - 2.05, x1: deskX + 2.05, z0: deskZ - 0.72, z1: deskZ + 0.72 });
+  // 共享学习桌（靠主题墙两侧）
+  const rowZ = backZ + s * 3.6;
+  const offsets = [7.4, 12.9, 18.4, 23.9, 29.4];
+  for (const sx of [-1, 1]) {
+    for (const off of offsets) {
+      const tx = dx + sx * off;
+      if (tx < x0 + 2.1 || tx > x1 - 2.1) continue;
+      if (Math.abs(tx - dx) < 5.6) continue;
+      iTable(room, tx, fy, rowZ, 2.35, 0.92, '#a97846');
+      iChair(room, tx - 0.62, fy, rowZ - s * 0.78, 0, -s, '#3f5d55');
+      iChair(room, tx + 0.62, fy, rowZ - s * 0.78, 0, -s, '#3f5d55');
+      iBox(room, 0.34, 0.03, 0.24, tx - 0.1, fy + 0.815, rowZ, iMat('#e8e2d2', 0.7));
+      iBox(room, 0.3, 0.03, 0.22, tx + 0.36, fy + 0.815, rowZ, iMat('#496878', 0.7));
+      obstacles.push({ x0: tx - 1.38, x1: tx + 1.38, z0: rowZ - 0.86, z1: rowZ + 0.86 });
+    }
+  }
+  // 靠侧墙沙发 / 长椅
+  let benchX = deskX + 17.0;
+  if (benchX > x1 - 2.4) benchX = x1 - 2.6;
+  if (benchX > x0 + 2.2) {
+    iSofa(room, benchX, fy, frontZ - s * 5.4, 2.7, true, '#486776', s);
+    obstacles.push({ x0: benchX - 1.5, x1: benchX + 1.5, z0: frontZ - s * 5.4 - 0.55, z1: frontZ - s * 5.4 + 0.55 });
+  }
+  // 自动售货机
+  const vx = x1 - 0.95, vz = frontZ - s * 8.6;
+  if (vz > z0 + 2 && vz < z1 - 2) {
+    iVending(room, vx, fy, vz, -1, '#b64535');
+    obstacles.push({ x0: vx - 0.55, x1: vx + 0.55, z0: vz - 0.5, z1: vz + 0.5 });
+  }
+  // 电梯与公告栏
+  if (spanX > 44) iElevator(room, x0 + 2.4, fy, backZ + backFace * 0.04, backFace, true, '电梯');
+  else iElevator(room, x0 + 2.4, fy, backZ + backFace * 0.04, backFace, true, '电梯');
+  iBoard(room, x0 + 0.07, fy + 2.15, frontZ - s * 9.4, 2.2, 1.35, 1, 0, 'z');
+  iBoard(room, x0 + 0.07, fy + 2.15, frontZ - s * 12.4, 2.2, 1.35, 1, 2, 'z');
+  // 绿植
+  for (const [px, pz] of [[x0 + 1.15, backZ + s * 1.25], [x1 - 1.15, backZ + s * 1.25], [x0 + 1.15, frontZ - s * 1.2], [x1 - 1.15, frontZ - s * 1.2]]) {
+    iPlant(room, px, fy, pz, 1.0);
+    obstacles.push({ x0: px - 0.42, x1: px + 0.42, z0: pz - 0.42, z1: pz + 0.42 });
+  }
+  // 墙面内窗
+  const winY = fy + Math.min(2.35, (cy - fy) * 0.55);
+  if (spanZ > 10) {
+    iWindow(room, x0 + 0.03, winY, z0 + spanZ * 0.3, 2.0, 1.5, 'z', 1);
+    iWindow(room, x0 + 0.03, winY, z0 + spanZ * 0.72, 2.0, 1.5, 'z', 1);
+    iWindow(room, x1 - 0.03, winY, z0 + spanZ * 0.3, 2.0, 1.5, 'z', -1);
+    iWindow(room, x1 - 0.03, winY, z0 + spanZ * 0.72, 2.0, 1.5, 'z', -1);
+  }
+}
+
+function decorateAdmin(room, c, o, obstacles) {
+  const { x0, x1, z0, z1, fy, cy, dx, accentHex } = c;
+  const backZ = z0, frontZ = z1, spanX = x1 - x0, spanZ = z1 - z0;
+  iFeatureWall(room, dx, fy + 0.5, backZ + 0.08, Math.min(11.5, spanX * 0.42), 2.95, 'x', 1, accentHex);
+  iSign(room, o.title || '行政楼', o.subtitle || '行政服务大厅 · ADMINISTRATION HALL', Math.min(8.6, spanX * 0.32), 1.85, dx, fy + 2.22, backZ + 0.22, 0, { w: 768, h: 190 });
+  // 长条服务台
+  const cw = Math.min(27, spanX * 0.56), cz = backZ + 5.3;
+  const wood = iMat('#7d5637', 0.72), stone = iMat('#e2dccd', 0.36), accent = iMat(accentHex, 0.55, 0.06, 0.08);
+  iBox(room, cw, 1.02, 1.45, dx, fy + 0.51, cz, wood);
+  iBox(room, cw + 0.35, 0.1, 1.72, dx, fy + 1.07, cz, stone);
+  iBox(room, cw - 0.5, 0.36, 0.05, dx, fy + 0.56, cz + 0.74, accent);
+  iBox(room, cw * 0.4, 0.12, 0.06, dx, fy + 0.56, cz + 0.77, iGlow('#f6e7c1'));
+  const stations = Math.max(3, Math.round(cw / 5));
+  for (let i = 0; i < stations; i++) {
+    const sx = dx - cw / 2 + cw * (i + 0.5) / stations;
+    iBox(room, 0.05, 0.6, 1.05, sx - cw / stations * 0.5, fy + 1.42, cz, iMat('#b8d4dd', 0.2, 0.2));
+    iBox(room, 0.56, 0.4, 0.06, sx, fy + 1.42, cz - 0.15, iMat('#252c2e', 0.4, 0.35));
+    iBox(room, 0.48, 0.31, 0.02, sx, fy + 1.42, cz - 0.11, iGlow('#cbe7f1'));
+    iBox(room, 0.08, 0.18, 0.08, sx, fy + 1.2, cz - 0.15, iMat('#252c2e', 0.4, 0.35));
+    iBox(room, 0.62, 0.16, 0.04, sx, fy + 0.76, cz + 0.75, iGlow('#f4e5be'));
+  }
+  obstacles.push({ x0: dx - cw / 2 - 0.3, x1: dx + cw / 2 + 0.3, z0: cz - 0.95, z1: cz + 0.95 });
+  // 等候区沙发
+  const seatZ = frontZ - 6.2;
+  for (const sx of [-1, 1]) {
+    const bx = dx + sx * Math.min(spanX * 0.2, 9.0);
+    iSofa(room, bx, fy, seatZ, 3.0, true, '#445f6b', 1);
+    obstacles.push({ x0: bx - 1.65, x1: bx + 1.65, z0: seatZ - 0.6, z1: seatZ + 0.6 });
+  }
+  iTable(room, dx, fy, seatZ - 0.1, 1.4, 0.8, '#9c7248', 0.46);
+  obstacles.push({ x0: dx - 0.85, x1: dx + 0.85, z0: seatZ - 0.6, z1: seatZ + 0.4 });
+  // 导视牌 / 电梯 / 绿植 / 公告栏
+  iElevator(room, dx + Math.min(spanX * 0.36, 17), fy, backZ + 0.05, 1, true, '电梯');
+  iClassroomDoor(room, dx - Math.min(spanX * 0.36, 17), fy, backZ + 0.03, 1, '值班室', accentHex);
+  iVending(room, x1 - 0.95, fy, frontZ - 6.8, -1, '#2f5f7c');
+  obstacles.push({ x0: x1 - 1.55, x1: x1 - 0.35, z0: frontZ - 7.35, z1: frontZ - 6.25 });
+  for (const [px, pz] of [[x0 + 1.2, backZ + 1.3], [x1 - 1.2, backZ + 1.3], [x0 + 1.2, frontZ - 1.3], [x1 - 1.2, frontZ - 1.3]]) {
+    iPlant(room, px, fy, pz, 1.05);
+    obstacles.push({ x0: px - 0.42, x1: px + 0.42, z0: pz - 0.42, z1: pz + 0.42 });
+  }
+  iBoard(room, x0 + 0.07, fy + 2.2, z0 + spanZ * 0.45, 2.4, 1.4, 1, 0, 'z');
+  iBoard(room, x0 + 0.07, fy + 2.2, z0 + spanZ * 0.7, 2.4, 1.4, 1, 2, 'z');
+  const winY = fy + 2.45;
+  iWindow(room, x0 + 0.03, winY, z0 + spanZ * 0.26, 2.0, 1.55, 'z', 1);
+  iWindow(room, x1 - 0.03, winY, z0 + spanZ * 0.3, 2.0, 1.55, 'z', -1);
+  iWindow(room, x1 - 0.03, winY, z0 + spanZ * 0.62, 2.0, 1.55, 'z', -1);
+}
+
+function decorateLab(room, c, o, obstacles) {
+  const { x0, x1, z0, z1, fy, cy, dx, accentHex } = c;
+  const spanX = x1 - x0, spanZ = z1 - z0;
+  iFeatureWall(room, dx, fy + 0.5, z0 + 0.08, Math.min(6.8, spanX * 0.24), 2.75, 'x', 1, accentHex);
+  iSign(room, o.title || '实验楼', o.subtitle || '创新实验大厅 · LAB & INNOVATION', Math.min(5.8, spanX * 0.21), 1.45, dx, fy + 2.08, z0 + 0.22, 0, { w: 640, h: 170, bg1: '#1c3947', bg2: '#12262f' });
+  if (spanX > 40) {
+    iClassroomDoor(room, dx - Math.min(spanX * 0.32, 17.5), fy, z0 + 0.03, 1, '101 实验室', accentHex);
+    iClassroomDoor(room, dx + Math.min(spanX * 0.32, 17.5), fy, z0 + 0.03, 1, '102 实验室', accentHex);
+  }
+  const deskX = dx - Math.min(spanX * 0.22, 7.6), deskZ = z1 - 3.7;
+  iDesk(room, deskX, fy, deskZ, 3.6, 1.1, accentHex, 1);
+  obstacles.push({ x0: deskX - 1.9, x1: deskX + 1.9, z0: deskZ - 0.72, z1: deskZ + 0.72 });
+  // 科技展台
+  const kinds = ['rover', 'printer', 'drone', 'arm'];
+  const rowZ = z0 + 3.7;
+  const offs = [-11.5, -6.0, 6.0, 11.5, 17.0, -17.0];
+  let ki = 0;
+  for (const off of offs) {
+    const px = dx + off;
+    if (px < x0 + 2.1 || px > x1 - 2.1) continue;
+    if (Math.abs(px - dx) < 4.8) continue;
+    iPedestal(room, px, rowZ, fy, kinds[ki++ % kinds.length], accentHex);
+    obstacles.push({ x0: px - 0.82, x1: px + 0.82, z0: rowZ - 0.82, z1: rowZ + 0.82 });
+    if (ki >= 4) break;
+  }
+  const bx = dx + Math.min(spanX * 0.25, 9.5), bz = z1 - 5.4;
+  if (bx < x1 - 1.8) {
+    iSofa(room, bx, fy, bz, 2.6, true, '#3e6470', 1);
+    obstacles.push({ x0: bx - 1.45, x1: bx + 1.45, z0: bz - 0.55, z1: bz + 0.55 });
+  }
+  iVending(room, x1 - 0.95, fy, z1 - 8.4, -1, '#2e6784');
+  obstacles.push({ x0: x1 - 1.55, x1: x1 - 0.35, z0: z1 - 8.95, z1: z1 - 7.85 });
+  iElevator(room, x0 + 2.4, fy, z0 + 0.05, 1, true, '电梯');
+  iBoard(room, x0 + 0.07, fy + 2.15, z0 + spanZ * 0.42, 2.3, 1.4, 1, 2, 'z');
+  iBoard(room, x0 + 0.07, fy + 2.15, z0 + spanZ * 0.68, 2.3, 1.4, 1, 0, 'z');
+  for (const [px, pz] of [[x0 + 1.15, z0 + 1.3], [x1 - 1.15, z0 + 1.3], [x0 + 1.15, z1 - 1.25], [x1 - 1.15, z1 - 1.25]]) {
+    iPlant(room, px, fy, pz, 0.95);
+    obstacles.push({ x0: px - 0.4, x1: px + 0.4, z0: pz - 0.4, z1: pz + 0.4 });
+  }
+  const winY = fy + 2.25;
+  iWindow(room, x0 + 0.03, winY, z0 + spanZ * 0.26, 2.0, 1.45, 'z', 1);
+  iWindow(room, x0 + 0.03, winY, z0 + spanZ * 0.8, 2.0, 1.45, 'z', 1);
+  iWindow(room, x1 - 0.03, winY, z0 + spanZ * 0.26, 2.0, 1.45, 'z', -1);
+  iWindow(room, x1 - 0.03, winY, z0 + spanZ * 0.56, 2.0, 1.45, 'z', -1);
+}
+
+function decorateEngtrain(room, c, o, obstacles) {
+  const { x0, x1, z0, z1, fy, cy, dx, accentHex } = c;
+  const spanX = x1 - x0, spanZ = z1 - z0;
+  iFeatureWall(room, dx, fy + 0.45, z0 + 0.08, Math.min(8.4, spanX * 0.24), 2.75, 'x', 1, accentHex);
+  iSign(room, o.title || '工程训练中心', o.subtitle || '工程实训大厅 · ENGINEERING TRAINING', Math.min(7.0, spanX * 0.2), 1.5, dx, fy + 2.08, z0 + 0.22, 0, { w: 700, h: 170, bg1: '#1d3642', bg2: '#10232b' });
+  const deskX = dx - Math.min(spanX * 0.3, 24), deskZ = z1 - 4.0;
+  iDesk(room, deskX, fy, deskZ, 3.6, 1.1, accentHex, 1);
+  obstacles.push({ x0: deskX - 1.9, x1: deskX + 1.9, z0: deskZ - 0.72, z1: deskZ + 0.72 });
+  // 大型实训模型展台
+  const items = [['cnc', dx - 15.5, z0 + 6.4], ['arm', dx - 10.6, z0 + 6.4], ['rover', dx + 10.6, z0 + 6.4], ['printer', dx + 15.5, z0 + 6.4]];
+  for (const [kind, px, pz] of items) {
+    if (px < x0 + 2.2 || px > x1 - 2.2) continue;
+    iPedestal(room, px, pz, fy, kind, accentHex);
+    obstacles.push({ x0: px - 0.85, x1: px + 0.85, z0: pz - 0.85, z1: pz + 0.85 });
+  }
+  // 靠北墙工具柜与工作台
+  const cabX = dx + 7.4, cabZ = z0 + 1.0;
+  for (let i = 0; i < 4; i++) {
+    const px = cabX + i * 1.75;
+    iBox(room, 1.55, 2.0, 0.72, px, fy + 1.0, cabZ, iMat(i % 2 ? '#b44c34' : '#3c5e71', 0.5, 0.3, 0.08));
+    iBox(room, 1.34, 0.05, 0.05, px, fy + 1.45, cabZ + 0.38, iMat('#d8d5ca', 0.4, 0.5));
+    for (let d = 0; d < 3; d++) iBox(room, 1.36, 0.5, 0.03, px, fy + 0.35 + d * 0.55, cabZ + 0.37, iMat('#2f373b', 0.5, 0.35));
+  }
+  obstacles.push({ x0: cabX - 0.95, x1: cabX + 4 * 1.75 - 0.7, z0: cabZ - 0.5, z1: cabZ + 0.5 });
+  // 长条实训工作台
+  const wtX = dx, wtZ = z1 - 10.5;
+  iTable(room, wtX, fy, wtZ, Math.min(18, spanX * 0.4), 1.35, '#8c6c45', 0.88);
+  for (const sx of [-1, 1]) {
+    iBox(room, 0.8, 0.42, 0.45, wtX + sx * 4.8, fy + 1.06, wtZ, iMat('#58656b', 0.5, 0.4));
+    iBox(room, 0.55, 0.3, 0.05, wtX + sx * 4.8, fy + 1.28, wtZ - 0.2, iMat('#273034', 0.4, 0.35));
+  }
+  obstacles.push({ x0: wtX - Math.min(9.2, spanX * 0.2) - 0.2, x1: wtX + Math.min(9.2, spanX * 0.2) + 0.2, z0: wtZ - 0.88, z1: wtZ + 0.88 });
+  // 安全帽架 / 展板 / 绿植
+  iBoard(room, x0 + 0.07, fy + 2.2, z0 + spanZ * 0.5, 2.6, 1.45, 1, 1, 'z');
+  iBoard(room, x1 - 0.07, fy + 2.2, z0 + spanZ * 0.4, 2.6, 1.45, -1, 0, 'z');
+  for (const [px, pz] of [[x0 + 1.2, z0 + 1.3], [x1 - 1.2, z0 + 1.3], [x0 + 1.2, z1 - 1.3], [x1 - 1.2, z1 - 1.3]]) {
+    iPlant(room, px, fy, pz, 1.0);
+    obstacles.push({ x0: px - 0.42, x1: px + 0.42, z0: pz - 0.42, z1: pz + 0.42 });
+  }
+  const winY = fy + 2.3;
+  iWindow(room, x0 + 0.03, winY, z0 + spanZ * 0.28, 2.2, 1.5, 'z', 1);
+  iWindow(room, x0 + 0.03, winY, z0 + spanZ * 0.74, 2.2, 1.5, 'z', 1);
+  iWindow(room, x1 - 0.03, winY, z0 + spanZ * 0.72, 2.2, 1.5, 'z', -1);
+}
+
+function decorateLogistics(room, c, o, obstacles) {
+  const { x0, x1, z0, z1, fy, cy, dx, accentHex } = c;
+  const spanX = x1 - x0, spanZ = z1 - z0;
+  iFeatureWall(room, dx, fy + 0.5, z0 + 0.08, Math.min(5.8, spanX * 0.25), 2.65, 'x', 1, accentHex);
+  iSign(room, o.title || '后勤楼', o.subtitle || '后勤服务大厅 · LOGISTICS SERVICE', Math.min(4.8, spanX * 0.21), 1.35, dx, fy + 2.05, z0 + 0.22, 0, { w: 620, h: 168 });
+  const deskX = dx, deskZ = z0 + 4.9;
+  iDesk(room, deskX, fy, deskZ, Math.min(8.4, spanX * 0.42), 1.15, accentHex, 1);
+  obstacles.push({ x0: deskX - Math.min(4.4, spanX * 0.22), x1: deskX + Math.min(4.4, spanX * 0.22), z0: deskZ - 0.75, z1: deskZ + 0.75 });
+  for (const sx of [-1, 1]) {
+    const bx = dx + sx * Math.min(spanX * 0.27, 8.0), bz = z1 - 5.0;
+    iSofa(room, bx, fy, bz, 2.6, true, '#4d6470', 1);
+    obstacles.push({ x0: bx - 1.45, x1: bx + 1.45, z0: bz - 0.55, z1: bz + 0.55 });
+  }
+  iBoard(room, x0 + 0.07, fy + 2.1, z0 + spanZ * 0.55, 2.3, 1.4, 1, 0, 'z');
+  iBoard(room, x1 - 0.07, fy + 2.1, z0 + spanZ * 0.5, 2.3, 1.4, -1, 2, 'z');
+  iVending(room, x1 - 0.95, fy, z1 - 8.2, -1, '#3d6b79');
+  obstacles.push({ x0: x1 - 1.55, x1: x1 - 0.35, z0: z1 - 8.75, z1: z1 - 7.65 });
+  for (const [px, pz] of [[x0 + 1.15, z0 + 1.3], [x1 - 1.15, z0 + 1.3], [x0 + 1.15, z1 - 1.25], [x1 - 1.15, z1 - 1.25]]) {
+    iPlant(room, px, fy, pz, 0.95);
+    obstacles.push({ x0: px - 0.4, x1: px + 0.4, z0: pz - 0.4, z1: pz + 0.4 });
+  }
+  iWindow(room, x0 + 0.03, fy + 2.2, z0 + spanZ * 0.45, 2.0, 1.4, 'z', 1);
+  iWindow(room, x1 - 0.03, fy + 2.2, z0 + spanZ * 0.42, 2.0, 1.4, 'z', -1);
+}
+
+function decorateColonnade(room, c, o, obstacles) {
+  const { x0, x1, z0, z1, fy, cy, dx, doorSide, accentHex } = c;
+  const s = doorSide === 'south' ? 1 : -1;
+  const backZ = doorSide === 'south' ? z0 : z1;
+  const frontZ = doorSide === 'south' ? z1 : z0;
+  const spanX = x1 - x0, spanZ = z1 - z0;
+  // 通透玻璃大厅中的独立主题景墙
+  const fw = Math.min(9.2, spanX * 0.16);
+  const fwZ = backZ + s * 1.15;
+  iFeatureWall(room, dx, fy + 0.35, fwZ, fw, 3.15, 'x', s, accentHex);
+  obstacles.push({ x0: dx - fw / 2, x1: dx + fw / 2, z0: fwZ - 0.18, z1: fwZ + 0.18 });
+  iSign(room, o.title || '公共教学楼', o.subtitle || '教学服务大厅 · 共享学习空间', fw - 1.2, 1.5, dx, fy + 2.5, backZ + s * 1.36, s > 0 ? 0 : Math.PI, { w: 700, h: 180 });
+  // 背靠景墙的接待台
+  const deskZ = backZ + s * 3.7;
+  iDesk(room, dx, fy, deskZ, 4.2, 1.15, accentHex, s);
+  obstacles.push({ x0: dx - 2.25, x1: dx + 2.25, z0: deskZ - 0.78, z1: deskZ + 0.78 });
+  // 两侧共享学习区
+  const rowZ = frontZ - s * 5.1;
+  for (const sx of [-1, 1]) {
+    for (const off of [9.5, 15.0, 20.5, 26.0]) {
+      const tx = dx + sx * off;
+      if (tx < x0 + 2.2 || tx > x1 - 2.2) continue;
+      iTable(room, tx, fy, rowZ, 2.3, 0.95, '#a87948');
+      iChair(room, tx - 0.6, fy, rowZ - s * 0.8, 0, -s, '#3e5e54');
+      iChair(room, tx + 0.6, fy, rowZ - s * 0.8, 0, -s, '#3e5e54');
+      iChair(room, tx - 0.6, fy, rowZ + s * 0.8, 0, s, '#3e5e54');
+      iChair(room, tx + 0.6, fy, rowZ + s * 0.8, 0, s, '#3e5e54');
+      obstacles.push({ x0: tx - 1.35, x1: tx + 1.35, z0: rowZ - 0.92, z1: rowZ + 0.92 });
+    }
+  }
+  // 靠近背墙两侧：沙发与绿植
+  for (const sx of [-1, 1]) {
+    const bx = dx + sx * Math.min(spanX * 0.36, 34);
+    if (bx > x0 + 2 && bx < x1 - 2) {
+      iSofa(room, bx, fy, backZ + s * 3.0, 2.6, true, '#476675', s);
+      obstacles.push({ x0: bx - 1.45, x1: bx + 1.45, z0: backZ + s * 3.0 - 0.55, z1: backZ + s * 3.0 + 0.55 });
+    }
+  }
+  for (const [px, pz] of [[x0 + 1.5, z0 + 1.5], [x1 - 1.5, z0 + 1.5], [x0 + 1.5, z1 - 1.5], [x1 - 1.5, z1 - 1.5], [dx - 5.8, backZ + s * 1.6], [dx + 5.8, backZ + s * 1.6]]) {
+    iPlant(room, px, fy, pz, 1.1);
+    obstacles.push({ x0: px - 0.45, x1: px + 0.45, z0: pz - 0.45, z1: pz + 0.45 });
+  }
+  // 玻璃大厅内侧的展板与导视
+  const bzCenter = (z0 + z1) / 2;
+  for (const sx of [-1, 1]) {
+    for (const oz of [-6.5, -2.0, 3.5]) {
+      const px = sx < 0 ? x0 + 0.35 : x1 - 0.35;
+      iBoard(room, px, fy + 2.35, bzCenter + oz * 2.0, 2.2, 1.35, -sx, (oz > 0 ? 0 : 2), 'z');
+    }
+  }
+}
+
+function decorateCanteen(room, c, o, obstacles) {
+  const { x0, x1, z0, z1, fy, cy, dx, dz, doorSide, baseY } = c;
+  const menus = getMenuMats();
+  const wood = iMat('#865d39', 0.72), topM = iMat('#e0d9ca', 0.4), accent = iMat('#b55b39', 0.58, 0.05, 0.1);
+  const steel = iMat('#c5ccd0', 0.32, 0.65), dark = iMat('#33393b', 0.45, 0.4);
+  const trayCols = ['#bf5f2f', '#d49a3d', '#5f8d4a', '#a6402e', '#e6d6ae', '#8a4d7a'];
+  const addFoodTray = (px, pz, alongX, idx, y) => {
+    const w = alongX ? 1.15 : 0.62, d = alongX ? 0.62 : 1.15;
+    iBox(room, w, 0.12, d, px, y, pz, steel);
+    iBox(room, w - 0.14, 0.09, d - 0.14, px, y + 0.05, pz, iMat(trayCols[idx % trayCols.length], 0.7, 0.02, 0.16));
+  };
+  const addMenu = (px, py, pz, w, h, ry, idx) => {
+    iBox(room, w, h, 0.12, px, py, pz, iMat('#262523', 0.5, 0.2), ry);
+    const off = 0.075;
+    iPlane(room, w - 0.12, h - 0.12, px + Math.sin(ry) * off, py, pz + Math.cos(ry) * off, menus[idx % menus.length], ry);
+  };
+  const addPendant = (px, pz, yTop, yBottom) => {
+    iCyl(room, 0.035, yTop - yBottom, px, (yTop + yBottom) / 2, pz, dark);
+    iCyl(room, 0.62, 0.28, px, yBottom, pz, iMat('#caa15e', 0.55, 0.2, 0.2), true);
+    iCyl(room, 0.46, 0.06, px, yBottom - 0.16, pz, iGlow('#fff0c8'), true);
+  };
+  const addTableSet = (tx, tz) => {
+    iTable(room, tx, fy, tz, 1.78, 0.78, '#b37e48');
+    for (const sx of [-0.46, 0.46]) for (const sz of [-0.73, 0.73]) iStool(room, tx + sx, fy, tz + sz, sz > 0 ? '#cf9b58' : '#c4a26b');
+    iBox(room, 0.5, 0.035, 0.34, tx - 0.3, fy + 0.81, tz, iMat('#dfd9cb', 0.6));
+    iCyl(room, 0.22, 0.1, tx + 0.34, fy + 0.84, tz, iMat('#ede8dc', 0.5), true);
+    obstacles.push({ x0: tx - 1.0, x1: tx + 1.0, z0: tz - 1.0, z1: tz + 1.0 });
+  };
+  const addDrinkBar = (px, pz, alongX) => {
+    const w = alongX ? 3.2 : 1.1, d = alongX ? 1.1 : 3.2;
+    iBox(room, w, 0.98, d, px, fy + 0.49, pz, wood);
+    iBox(room, w + 0.16, 0.08, d + 0.16, px, fy + 1.02, pz, topM);
+    iBox(room, alongX ? 0.9 : 0.62, 0.5, alongX ? 0.62 : 0.9, px, fy + 1.34, pz, steel);
+    for (let i = 0; i < 4; i++) iCyl(room, 0.09, 0.26, px + (alongX ? -0.8 + i * 0.22 : 0.3), fy + 1.2, pz + (alongX ? 0.3 : -0.8 + i * 0.22), iMat('#e8e3d8', 0.4), false);
+    obstacles.push({ x0: px - (alongX ? w / 2 + 0.15 : 0.68), x1: px + (alongX ? w / 2 + 0.15 : 0.68), z0: pz - (alongX ? 0.68 : w / 2 + 0.15), z1: pz + (alongX ? 0.68 : w / 2 + 0.15) });
+  };
+
+  if (doorSide === 'east') {
+    // 禾香苑：东侧入口，餐台沿西侧内墙展开
+    const counterX = x0 + 2.35, cLen = (z1 - z0) - 5.4, cZ = (z0 + z1) / 2;
+    iBox(room, 2.1, 1.05, cLen, counterX, fy + 0.525, cZ, wood);
+    iBox(room, 2.35, 0.1, cLen + 0.3, counterX, fy + 1.1, cZ, topM);
+    iBox(room, 0.06, 0.55, cLen - 1.2, counterX + 1.08, fy + 0.62, cZ, accent);
+    iBox(room, 0.07, 0.18, cLen * 0.45, counterX + 1.11, fy + 0.62, cZ, iGlow('#f7e7c2'));
+    // 菜品托盘与防溅玻璃
+    const nTray = Math.floor((cLen - 2.4) / 2.3);
+    for (let i = 0; i < nTray; i++) {
+      const tz = cZ - (cLen - 3.0) / 2 + i * 2.3;
+      addFoodTray(counterX + 0.28, tz, false, i, fy + 1.18);
+      addFoodTray(counterX - 0.48, tz, false, i + 2, fy + 1.18);
+    }
+    for (let i = 0; i <= nTray; i++) {
+      const tz = cZ - cLen / 2 + 1.0 + i * ((cLen - 2.0) / Math.max(1, nTray));
+      iBox(room, 0.05, 1.25, 0.05, counterX + 1.02, fy + 1.82, tz, dark);
+    }
+    iBox(room, 0.06, 0.04, cLen - 2.0, counterX + 1.02, fy + 2.44, cZ, iMat('#b8d5dc', 0.2, 0.2));
+    iBox(room, 0.06, 0.5, cLen - 2.0, counterX + 1.02, fy + 1.78, cZ, iMat('#a9cbd4', 0.15, 0.25, 0.1));
+    obstacles.push({ x0: counterX - 1.15, x1: counterX + 1.15, z0: z0 + 2.4, z1: z1 - 2.4 });
+    // 西墙菜单与招牌
+    addMenu(x0 + 0.08, fy + 2.72, cZ, 4.2, 1.25, Math.PI / 2, 0);
+    addMenu(x0 + 0.08, fy + 2.72, cZ - 6.0, 4.2, 1.25, Math.PI / 2, 1);
+    addMenu(x0 + 0.08, fy + 2.72, cZ + 6.0, 4.2, 1.25, Math.PI / 2, 2);
+    iSign(room, o.title || '禾香苑', o.subtitle || '第一餐厅 · 就餐大厅', 4.4, 0.62, x0 + 0.1, cy - 0.42, cZ, Math.PI / 2, { w: 560, h: 96 });
+    for (let i = 0; i < 4; i++) addPendant(counterX + 0.75, cZ - (cLen / 2 - 3.5) + i * ((cLen - 7) / 3), cy - 0.1, fy + 3.25);
+    // 餐桌阵列：留出中部入口通道，避开弧形玻璃厅的圆形轮廓
+    const rowOffs = [4.9, 9.5];
+    const colStart = x0 + 7.3, colStep = 5.6;
+    for (let cxi = 0; cxi < 10; cxi++) {
+      const tx = colStart + cxi * colStep;
+      if (tx > x1 - 4.0) break;
+      for (const sz of [-1, 1]) for (const off of rowOffs) {
+        const tz = dz + sz * off;
+        if (tz < z0 + 2.3 || tz > z1 - 2.3) continue;
+        if (Math.hypot(tx + 149, tz + 145.4) < 15.2) continue;
+        addTableSet(tx, tz);
+      }
+    }
+    addDrinkBar(x1 - 3.2, z1 - 5.2, false);
+    // 东侧入口雨棚与标识
+    const ex = x1 + 0.65, ey = c.fy + c.doorH;
+    const white = iMat('#eceae3', 0.55, 0.04, 0.15);
+    iBox(room, 3.3, 0.16, 6.0, ex + 1.35, ey + 0.55, dz, white);
+    iBox(room, 3.45, 0.12, 6.15, ex + 1.35, ey + 0.45, dz, iMat('#b55b39', 0.55, 0.1, 0.1));
+    for (const sz of [-1, 1]) iBox(room, 0.26, ey + 0.45, 0.26, ex + 2.8, (ey + 0.45) / 2, dz + sz * 2.7, white);
+    iBox(room, 5.6, 0.14, 6.0, ex + 2.8, 0.07, dz, iMat('#cfc8b8', 0.66, 0.04, 0.1));
+    iBox(room, 5.2, 0.30, 6.0, ex +2.6, 0.15, dz, iMat('#d9d2c3', 0.64, 0.04, 0.1));
+    iSign(room, '禾香苑 · 东入口', '第一餐厅 EAST ENTRANCE', 3.6, 0.66, ex + 3.05, ey + 1.25, dz, Math.PI / 2, { w: 600, h: 110 });
+  } else {
+    // 丰味园：南向正门，餐台沿北侧内墙展开
+    const counterZ = z0 + 2.35, cLen = Math.min((x1 - x0) - 9, 34), cX = dx;
+    iBox(room, cLen, 1.05, 2.1, cX, fy + 0.525, counterZ, wood);
+    iBox(room, cLen + 0.3, 0.1, 2.35, cX, fy + 1.1, counterZ, topM);
+    iBox(room, cLen - 1.2, 0.55, 0.06, cX, fy + 0.62, counterZ + 1.08, accent);
+    iBox(room, cLen * 0.45, 0.18, 0.07, cX, fy + 0.62, counterZ + 1.11, iGlow('#f7e7c2'));
+    const nTray = Math.floor((cLen - 2.4) / 2.3);
+    for (let i = 0; i < nTray; i++) {
+      const tx = cX - (cLen - 3.0) / 2 + i * 2.3;
+      addFoodTray(tx, counterZ + 0.28, true, i, fy + 1.18);
+      addFoodTray(tx, counterZ - 0.48, true, i + 2, fy + 1.18);
+    }
+    for (let i = 0; i <= nTray; i++) {
+      const tx = cX - cLen / 2 + 1.0 + i * ((cLen - 2.0) / Math.max(1, nTray));
+      iBox(room, 0.05, 1.25, 0.05, tx, fy + 1.82, counterZ + 1.02, dark);
+    }
+    iBox(room, cLen - 2.0, 0.04, 0.06, cX, fy + 2.44, counterZ + 1.02, iMat('#b8d5dc', 0.2, 0.2));
+    iBox(room, cLen - 2.0, 0.5, 0.06, cX, fy + 1.78, counterZ + 1.02, iMat('#a9cbd4', 0.15, 0.25, 0.1));
+    obstacles.push({ x0: cX - cLen / 2 - 1.15, x1: cX + cLen / 2 + 1.15, z0: z0 + 2.4, z1: z0 + 3.5 });
+    addMenu(cX, fy + 2.72, z0 + 0.08, 4.2, 1.25, 0, 0);
+    addMenu(cX - 6.0, fy + 2.72, z0 + 0.08, 4.2, 1.25, 0, 1);
+    addMenu(cX + 6.0, fy + 2.72, z0 + 0.08, 4.2, 1.25, 0, 2);
+    iSign(room, o.title || '丰味园', o.subtitle || '学生餐厅 · 风味美食', 4.4, 0.62, cX, cy - 0.42, z0 + 0.1, 0, { w: 560, h: 96 });
+    for (let i = 0; i < 4; i++) addPendant(cX - cLen / 2 + 3.5 + i * ((cLen - 7) / 3), counterZ + 0.75, cy - 0.1, fy + 3.25);
+    const rowOffs = [1.2, 5.6, 10.0, 14.4, 18.8];
+    const colOffs = [6.2, 11.2, 16.2, 21.2, 26.2];
+    for (const sz of [-1, 1]) for (const ro of rowOffs) {
+      const tz = z0 + 7.2 + ro;
+      if (tz > z1 - 3.4) continue;
+      for (const sx of [-1, 1]) for (const co of colOffs) {
+        const tx = dx + sx * co;
+        if (tx < x0 + 2.3 || tx > x1 - 2.3) continue;
+        addTableSet(tx, tz);
+      }
+    }
+    addDrinkBar(x0 + 2.2, z1 - 5.0, false);
+  }
+}
+
+function decorateGym(room, c, o, obstacles) {
+  const { x0, x1, z0, z1, fy, cy, dx, accentHex } = c;
+  const spanX = x1 - x0, spanZ = z1 - z0;
+  const courtW = Math.min(44, spanX - 14), courtL = Math.min(58, spanZ - 17);
+  const cX = (x0 + x1) / 2, cZ = z0 + 5.2 + courtL / 2;
+  // 球场木地板与缓冲区
+  iBox(room, courtW + 0.7, 0.03, courtL + 0.7, cX, fy + 0.015, cZ, iMat('#d8cfbc', 0.6, 0.05, 0.1));
+  iBox(room, courtW, 0.06, courtL, cX, fy + 0.045, cZ, getBasketballCourtMat());
+  // 东西看台
+  const bleacherCol = ['#38596b', '#426779', '#4c7284', '#577d8e'];
+  const bleacherZ0 = cZ - Math.min(24, courtL / 2 + 1), bleacherZ1 = cZ + Math.min(24, courtL / 2 + 1);
+  const bleacherLen = bleacherZ1 - bleacherZ0;
+  for (const side of [-1, 1]) {
+    for (let r = 0; r < 4; r++) {
+      const depth = 1.65;
+      const bx = side < 0 ? x0 + 0.9 + r * 1.55 : x1 - 0.9 - r * 1.55;
+      const h = (r + 1) * 0.46;
+      iBox(room, depth, h, bleacherLen, bx, fy + h / 2, cZ, iMat('#cfd3d2', 0.7, 0.05, 0.1));
+      iBox(room, 0.46, 0.08, bleacherLen - 0.3, bx + (side < 0 ? -0.45 : 0.45), fy + h + 0.05, cZ, iMat(bleacherCol[r], 0.66, 0.05, 0.1));
+    }
+    obstacles.push({ x0: side < 0 ? x0 : x1 - 6.4, x1: side < 0 ? x0 + 6.4 : x1, z0: bleacherZ0, z1: bleacherZ1 });
+  }
+  // 两端篮球架
+  for (const end of [-1, 1]) {
+    const hz = cZ + end * (courtL / 2 - 1.3);
+    const hx = cX;
+    iBox(room, 0.42, 3.6, 0.42, hx, fy + 1.8, hz + end * 1.2, iMat('#d9dcd9', 0.55, 0.1, 0.14));
+    iBox(room, 0.3, 0.3, 1.3, hx, fy + 3.48, hz + end * 0.65, iMat('#d9dcd9', 0.55, 0.1, 0.14));
+    iBox(room, 1.82, 1.08, 0.07, hx, fy + 3.25, hz, iMat('#f2f3f0', 0.4, 0.1, 0.2));
+    iBox(room, 0.6, 0.44, 0.04, hx, fy + 3.04, hz - end * 0.045, iMat('#c14d2c', 0.5, 0.15));
+    iPart(room, I_GEO.torus, iMat('#d1552d', 0.42, 0.4), hx, fy + 3.05, hz - end * 0.34, 0.56, 0.56, 0.56, 0, Math.PI / 2, 0);
+    iCyl(room, 0.42, 0.42, hx, fy + 2.83, hz - end * 0.34, iMat('#f2f1ea', 0.8, 0, 0.22), true);
+    obstacles.push({ x0: hx - 0.5, x1: hx + 0.5, z0: hz + end * 1.2 - 0.5, z1: hz + end * 1.2 + 0.5 });
+  }
+  // 南北端墙软包与横幅
+  const pad = iMat('#3e6a74', 0.8, 0.02, 0.1);
+  iBox(room, courtW, 1.35, 0.12, cX, fy + 0.75, z0 + 0.1, pad);
+  iBox(room, courtW, 1.35, 0.12, cX, fy + 0.75, z1 - 0.1, pad);
+  iSign(room, o.title || '体育馆', o.subtitle || '篮球主馆 · 赛事与训练', Math.min(11, courtW * 0.34), 2.35, cX, fy + 7.6, z0 + 0.12, 0, { w: 800, h: 180, bg1: '#1d3e49', bg2: '#122830' });
+  iSign(room, '体育馆', '室内篮球主馆', Math.min(7.4, spanX * 0.2), 1.9, dx, fy + 4.8, z1 - 0.16, Math.PI, { w: 640, h: 170 });
+  // 高侧内窗
+  const winY = fy + 7.4;
+  for (const off of [-16, 0, 16]) {
+    iWindow(room, x1 - 0.03, winY, cZ + off, 5.2, 2.6, 'z', -1);
+    iWindow(room, x0 + 0.03, winY, cZ + off, 5.2, 2.6, 'z', 1);
+  }
+  // 入场大厅：接待台、长椅、绿植
+  const deskX = dx + 10.5, deskZ = z1 - 3.9;
+  iDesk(room, deskX, fy, deskZ, 3.8, 1.15, accentHex, 1);
+  obstacles.push({ x0: deskX - 2.0, x1: deskX + 2.0, z0: deskZ - 0.75, z1: deskZ + 0.75 });
+  for (const bx of [dx - 12, dx + 20]) {
+    if (bx < x0 + 2.5 || bx > x1 - 2.5) continue;
+    iBench(room, bx, fy, z1 - 2.2, 2.8, true, -1, '#8b623e');
+    obstacles.push({ x0: bx - 1.5, x1: bx + 1.5, z0: z1 - 2.65, z1: z1 - 1.85 });
+  }
+  for (const [px, pz] of [[x0 + 1.3, z1 - 1.3], [x1 - 1.3, z1 - 1.3], [x0 + 1.3, z0 + 1.6], [x1 - 1.3, z0 + 1.6]]) {
+    iPlant(room, px, fy, pz, 1.15);
+    obstacles.push({ x0: px - 0.46, x1: px + 0.46, z0: pz - 0.46, z1: pz + 0.46 });
+  }
+  // 屋架与灯光
+  const truss = iMat('#8b9497', 0.45, 0.45, 0.06);
+  const nTruss = 7;
+  for (let i = 0; i < nTruss; i++) {
+    const tz = z0 + spanZ * (i + 0.5) / nTruss;
+    iBox(room, spanX - 0.4, 0.3, 0.26, (x0 + x1) / 2, cy - 0.9, tz, truss);
+    iBox(room, spanX - 1.6, 0.18, 0.18, (x0 + x1) / 2, cy - 0.35, tz, truss);
+  }
+  // 顶部天窗与灯阵
+  iBox(room, 7.4, 0.06, courtL - 4, cX, cy - 0.08, cZ, iGlow('#dcf3ff'));
+  for (const sx of [-1, 1]) {
+    iBox(room, 0.26, 0.24, courtL - 3.6, cX + sx * 3.85, cy - 0.14, cZ, iMat('#c9cdcc', 0.5, 0.2, 0.1));
+  }
+  const lamp = iGlow('#fff4d8');
+  for (const sz of [-1, 0, 1]) for (let i = 0; i < 7; i++) {
+    const px = x0 + 8 + (spanX - 16) * i / 6;
+    const pz = cZ + sz * (courtL * 0.3);
+    iBox(room, 2.1, 0.08, 0.52, px, cy - 1.35, pz, iMat('#c9cdcc', 0.5, 0.2, 0.12));
+    iBox(room, 1.9, 0.04, 0.36, px, cy - 1.41, pz, lamp);
+  }
+}
+
+function decorateTraining(room, c, o, obstacles) {
+  const { x0, x1, z0, z1, fy, cy, dx, accentHex } = c;
+  const spanX = x1 - x0, spanZ = z1 - z0;
+  const cX = (x0 + x1) / 2, cZ = (z0 + z1) / 2 - 1.2;
+  const cw = Math.min(25, spanX - 10), cl = Math.min(30, spanZ - 14);
+  iBox(room, cw, 0.05, cl, cX, fy + 0.028, cZ, getTrainingCourtMat());
+  iBox(room, cw + 0.4, 0.025, cl + 0.4, cX, fy + 0.014, cZ, iMat('#d5cdbc', 0.6, 0.04, 0.08));
+  // 球网与网柱
+  const netZ = cZ;
+  const netW = cw * 0.7;
+  for (const sx of [-1, 1]) {
+    iCyl(room, 0.1, 1.56, cX + sx * netW / 2, fy + 0.78, netZ, iMat('#42494b', 0.4, 0.45));
+    iBox(room, 0.45, 0.05, 0.45, cX + sx * netW / 2, fy + 0.03, netZ, iMat('#42494b', 0.4, 0.45));
+    obstacles.push({ x0: cX + sx * netW / 2 - 0.2, x1: cX + sx * netW / 2 + 0.2, z0: netZ - 0.2, z1: netZ + 0.2 });
+  }
+  iBox(room, netW, 0.04, 0.05, cX, fy + 1.5, netZ, iMat('#eeeae0', 0.8, 0, 0.15));
+  iBox(room, netW, 0.76, 0.03, cX, fy + 1.08, netZ, iMat('#e4e8e6', 0.8, 0, 0.16));
+  for (let i = 0; i < 13; i++) iBox(room, 0.025, 0.76, 0.045, cX - netW / 2 + i * netW / 12, fy + 1.08, netZ, iMat('#b6bfc1', 0.7));
+  // 北侧储物柜
+  const lz = z0 + 0.62;
+  for (let i = 0; i < 7; i++) {
+    const px = dx - 7.2 + i * 1.75;
+    iBox(room, 1.6, 2.1, 0.72, px, fy + 1.05, lz, iMat('#586469', 0.5, 0.3, 0.08));
+    iBox(room, 0.66, 1.94, 0.04, px - 0.4, fy + 1.05, lz + 0.37, iMat(i % 2 ? '#3f6070' : '#6d7e83', 0.45, 0.25, 0.08));
+    iBox(room, 0.66, 1.94, 0.04, px + 0.4, fy + 1.05, lz + 0.37, iMat(i % 2 ? '#3f6070' : '#6d7e83', 0.45, 0.25, 0.08));
+    iBox(room, 0.34, 0.14, 0.03, px - 0.4, fy + 1.85, lz + 0.4, iMat('#e5dfd0', 0.6));
+    iBox(room, 0.34, 0.14, 0.03, px + 0.4, fy + 1.85, lz + 0.4, iMat('#e5dfd0', 0.6));
+  }
+  obstacles.push({ x0: dx - 8.15, x1: dx + 4.05, z0: lz - 0.5, z1: lz + 0.55 });
+  // 场边长椅与器材架
+  for (const sx of [-1, 1]) {
+    const bx = sx < 0 ? x0 + 2.0 : x1 - 2.0, bz = cZ;
+    iBench(room, bx, fy, bz, 3.4, false, -sx, '#8f6640');
+    obstacles.push({ x0: bx - 0.5, x1: bx + 0.5, z0: bz - 1.8, z1: bz + 1.8 });
+  }
+  const rackX = x1 - 1.15, rackZ = z0 + 7.5;
+  iBox(room, 1.15, 1.85, 4.2, rackX, fy + 0.925, rackZ, iMat('#4d5b60', 0.5, 0.35, 0.08));
+  for (let r = 0; r < 3; r++) {
+    iBox(room, 1.2, 0.07, 3.95, rackX, fy + 0.45 + r * 0.52, rackZ, iMat('#2b3336', 0.5, 0.3));
+    for (let k = 0; k < 4; k++) iSph(room, 0.36, 0.36, 0.36, rackX, fy + 0.68 + r * 0.52, rackZ - 1.4 + k * 0.92, iMat(k % 2 ? '#d68b3c' : '#d7d4c8', 0.7, 0.03, 0.14));
+  }
+  obstacles.push({ x0: rackX - 0.68, x1: rackX + 0.68, z0: rackZ - 2.25, z1: rackZ + 2.25 });
+  // 入口接待台与标牌
+  const deskX = dx - 11.5, deskZ = z1 - 3.6;
+  iDesk(room, deskX, fy, deskZ, 3.6, 1.1, accentHex, 1);
+  obstacles.push({ x0: deskX - 1.92, x1: deskX + 1.92, z0: deskZ - 0.74, z1: deskZ + 0.74 });
+  iSign(room, o.title || '训练馆', o.subtitle || '综合训练厅 · TRAINING HALL', 6.2, 1.65, dx, fy + 4.7, z1 - 0.16, Math.PI, { w: 680, h: 170 });
+  // 西墙镜面与拉伸区
+  const mirror = iMat('#bfd8e2', 0.12, 0.82, 0.14);
+  for (const oz of [-7, 0, 7]) {
+    iBox(room, 0.05, 2.5, 4.6, x0 + 0.06, fy + 2.0, cZ + oz, mirror);
+    iBox(room, 0.08, 0.12, 4.8, x0 + 0.08, fy + 3.3, cZ + oz, iMat('#3a4143', 0.5, 0.4));
+  }
+  // 顶部灯带
+  const lamp = iGlow('#fff3d6');
+  for (const sz of [-1, 0, 1]) for (let i = 0; i < 4; i++) {
+    const px = x0 + 7 + (spanX - 14) * i / 3;
+    iBox(room, 3.0, 0.09, 0.42, px, cy - 0.08, cZ + sz * (cl * 0.27), iMat('#d0d1c9', 0.5, 0.2, 0.12));
+    iBox(room, 2.7, 0.045, 0.28, px, cy - 0.135, cZ + sz * (cl * 0.27), lamp);
+  }
+  for (const [px, pz] of [[x0 + 1.3, z1 - 1.3], [x1 - 1.3, z1 - 1.3], [x0 + 1.3, z0 + 1.3]]) {
+    iPlant(room, px, fy, pz, 1.0);
+    obstacles.push({ x0: px - 0.42, x1: px + 0.42, z0: pz - 0.42, z1: pz + 0.42 });
+  }
+}
+
+/* 生成室内、合并网格并登记碰撞 */
+function buildEnterableInterior(opt) {
+  const room = new THREE.Group();
+  room.name = `${opt.title || '建筑'} · 室内`;
+  const theme = opt.theme || 'academic';
+  const baseY0 = opt.baseY || 0;
+  // 普通楼栋外立面自带 0.42 m 石材勒脚（整块基座），室内地面需抬到勒脚顶面之上
+  const plinth = theme === 'colonnade' ? 0 : 0.42;
+  const o = { ...opt, baseY: baseY0 + plinth };
+  if (o.doorH) o.doorH = Math.max(2.7, o.doorH - plinth);
+  if (theme === 'gym') o.ceilH = opt.ceilH || 12.4;
+  if (theme === 'training') o.ceilH = opt.ceilH || 9.0;
+  if (theme === 'colonnade') { o.ceilH = opt.ceilH || 4.3; o.glassWalls = true; o.floorKind = 'terrazzo'; }
+  if (!o.floorKind) o.floorKind = theme === 'canteen' ? 'tile' : theme === 'admin' ? 'stone' : theme === 'engtrain' ? 'epoxy' : theme === 'gym' ? 'epoxy' : 'terrazzo';
+  const c = buildRoomShell(room, o);
+  const obstacles = [];
+  if (theme === 'gym') decorateGym(room, c, o, obstacles);
+  else if (theme === 'training') decorateTraining(room, c, o, obstacles);
+  else if (theme === 'canteen') decorateCanteen(room, c, o, obstacles);
+  else if (theme === 'admin') decorateAdmin(room, c, o, obstacles);
+  else if (theme === 'lab') decorateLab(room, c, o, obstacles);
+  else if (theme === 'engtrain') decorateEngtrain(room, c, o, obstacles);
+  else if (theme === 'logistics') decorateLogistics(room, c, o, obstacles);
+  else if (theme === 'colonnade') decorateColonnade(room, c, o, obstacles);
+  else decorateAcademic(room, c, o, obstacles);
+  if (opt.courtyard) decorateCourtyard(room, o, obstacles);
+  if (theme !== 'gym' && theme !== 'training') addCeilingLights(room, c);
+  mergeStaticMeshes(room, opt.id);
+  const parent = opt.parent || buildTarget.group;
+  parent.add(room);
+
+  // 碰撞区域
+  const allowed = [{ x0: c.x0, x1: c.x1, z0: c.z0, z1: c.z1 }];
+  if (c.doorSide === 'south') allowed.push({ x0: c.dx - c.doorW / 2, x1: c.dx + c.doorW / 2, z0: c.z1 - 2.3, z1: Infinity });
+  else if (c.doorSide === 'north') allowed.push({ x0: c.dx - c.doorW / 2, x1: c.dx + c.doorW / 2, z0: -Infinity, z1: c.z0 + 2.3 });
+  else if (c.doorSide === 'east') allowed.push({ x0: c.x1 - 2.3, x1: Infinity, z0: c.dz - c.doorW / 2, z1: c.dz + c.doorW / 2 });
+  else allowed.push({ x0: -Infinity, x1: c.x0 + 2.3, z0: c.dz - c.doorW / 2, z1: c.dz + c.doorW / 2 });
+  if (opt.courtyard) {
+    const cy = opt.courtyard;
+    allowed.push({ x0: cy.x - cy.w / 2 + cy.wt, x1: cy.x + cy.w / 2 - cy.wt, z0: cy.mainZ + cy.wt / 2, z1: Infinity });
+  }
+  if (Array.isArray(opt.extraAllowed)) for (const r of opt.extraAllowed) allowed.push(r);
+  const plinthTop = baseY0 + plinth;
+  const fyTop = plinthTop + 0.12;
+  const slabX0 = opt.x - opt.w / 2, slabX1 = opt.x + opt.w / 2;
+  const slabZ0 = opt.z - opt.d / 2, slabZ1 = opt.z + opt.d / 2;
+  const innerFloor = opt.floorAt || ((x, z) => {
+    if (x >= c.x0 && x <= c.x1 && z >= c.z0 && z <= c.z1) return fyTop;
+    if (plinth > 0 && x >= slabX0 - 0.27 && x <= slabX1 + 0.27 && z >= slabZ0 - 0.27 && z <= slabZ1 + 0.27) return plinthTop;
+    if (opt.extraFloor) {
+      const eh = opt.extraFloor(x, z, { fyTop, plinthTop, c, o });
+      if (eh != null) return eh;
+    }
+    return null;
+  });
+  ENTERABLE_BUILDINGS.push({
+    title: opt.title || '',
+    anchor: opt.solidAnchor || { x: opt.x, z: opt.z },
+    allowed, hard: obstacles,
+    floorAt: innerFloor,
+    footOverride: opt.footOverride || null,
+    ex: null, foot: null, solidRef: null
+  });
+}
+
 function addSlab(o) {
   const {
     x, z, w, d, h, floors, name = '', style = 'teach', accent = '#3d6c50', roof = '#b8bcb8',
     baseY = 0, rot = 0, lit = 0.36, stripe = false, units = true, simple = false,
-    id = null, seed = 1, textColor = null, em = null, parent = null, entrance = null
+    id = null, seed = 1, textColor = null, em = null, parent = null, entrance = null,
+    enterable = null, enterTheme = null
   } = o;
   const g = parent || buildTarget.group;
+  let enter = enterable ? { ...enterable } : null;
+  if (enter) {
+    if (enter.theme == null) enter.theme = enterTheme || 'academic';
+    enter.x = enter.x != null ? enter.x : x;
+    enter.z = enter.z != null ? enter.z : z;
+    enter.w = enter.w != null ? enter.w : w;
+    enter.d = enter.d != null ? enter.d : d;
+    enter.h = h; enter.floors = floors; enter.baseY = baseY; enter.style = style;
+    enter.accent = enter.accent || accent; enter.seed = seed; enter.name = name;
+    enter.doorSide = enter.doorSide || 'south';
+    enter.doorW = enter.doorW || clamp(w * 0.086, 4.2, 5.0);
+    enter.doorH = enter.doorH || clamp((h / floors) * 0.8, 3.2, 3.85);
+    enter.doorX = enter.doorX != null ? enter.doorX : enter.x;
+    enter.doorZ = enter.doorZ != null ? enter.doorZ : enter.z;
+    enter.parent = g;
+    enter.solidAnchor = enter.solidAnchor || { x, z };
+  }
   const front = makeFacadeMaps(w, h, floors, { name, style, accent, lit, stripe, seed, textColor, em });
   const side = makeFacadeMaps(d, h, floors, { style, accent, lit, seed: seed + 13, em, noName: true });
   const rmat = roofMat(roof);
   const geo = new THREE.BoxGeometry(w, h, d);
-  const mesh = new THREE.Mesh(geo, [side.mat, side.mat, rmat, rmat, front.mat, front.mat]);
+  let mats = [side.mat, side.mat, rmat, rmat, front.mat, front.mat];
+  if (enter) {
+    const holeH = Math.min(h * 0.85, enter.doorH + 0.12);
+    if (enter.doorSide === 'east' || enter.doorSide === 'west') {
+      const cutSide = cutFacadeMaterial(side.mat, d, h, enter.doorW, holeH, em);
+      mats = enter.doorSide === 'east'
+        ? [cutSide, side.mat, rmat, rmat, front.mat, front.mat]
+        : [side.mat, cutSide, rmat, rmat, front.mat, front.mat];
+    } else {
+      const cutFront = cutFacadeMaterial(front.mat, w, h, enter.doorW, holeH, em);
+      mats = enter.doorSide === 'south'
+        ? [side.mat, side.mat, rmat, rmat, cutFront, front.mat]
+        : [side.mat, side.mat, rmat, rmat, front.mat, cutFront];
+    }
+  }
+  const mesh = new THREE.Mesh(geo, mats);
   mesh.position.set(x, baseY + h / 2, z);
   mesh.rotation.y = rot;
   mesh.castShadow = true; mesh.receiveShadow = true;
@@ -2171,6 +3701,11 @@ function addSlab(o) {
       detBox(rg, 0.7, 0.05, 0.05, ax, 0.55 + 4.0, az, slabDetailMats.metalDark, id, false);
     }
   }
+  if (enter) {
+    enter.doorX = enter.doorX != null ? enter.doorX : x;
+    enter.doorZ = enter.doorZ != null ? enter.doorZ : z;
+    buildEnterableInterior(enter);
+  }
   return { mesh, rg };
 }
 
@@ -2178,11 +3713,20 @@ function addUBlock(o) {
   const {
     x, z, w, d, h, floors, name = '', style = 'dorm', open = 'south', wt = 14,
     baseY = 0, accent = '#3c6d57', roof = '#b7bbb7', lit = 0.36, id = null,
-    seed = 1, units = true, simple = false
+    seed = 1, units = true, simple = false, enterable = null, enterTheme = null
   } = o;
   const common = { h, floors, style, accent, roof, baseY, lit, id, units, seed, simple };
   if (open === 'south') {
-    addSlab({ ...common, x, z: z - d / 2 + wt / 2, w, d: wt, name, seed: seed + 1 });
+    let mainEnter = null;
+    if (enterable) {
+      const mainZ = z - d / 2 + wt / 2;
+      mainEnter = {
+        ...enterable, theme: enterable.theme || enterTheme || 'academic',
+        courtyard: enterable.courtyard || { x, z, w, d, wt, mainZ },
+        solidAnchor: enterable.solidAnchor || { x, z }
+      };
+    }
+    addSlab({ ...common, x, z: z - d / 2 + wt / 2, w, d: wt, name, seed: seed + 1, enterable: mainEnter, enterTheme });
     addSlab({ ...common, x: x - w / 2 + wt / 2, z: z + wt / 2, w: wt, d: d - wt, seed: seed + 2, entrance: false });
     addSlab({ ...common, x: x + w / 2 - wt / 2, z: z + wt / 2, w: wt, d: d - wt, seed: seed + 3, entrance: false });
   } else if (open === 'north') {
@@ -2203,7 +3747,8 @@ function addUBlock(o) {
 function addColonnade(o) {
   const {
     x, z, w, d, h, floors, name = '', side = 1, id = null, floorH = 4.8,
-    accent = '#3d6c50', baseY = 0, seed = 11, roof = '#b9bdb8'
+    accent = '#3d6c50', baseY = 0, seed = 11, roof = '#b9bdb8',
+    enterable = null, enterTheme = 'colonnade'
   } = o;
   const upperH = h - floorH;
   addSlab({
@@ -2214,9 +3759,25 @@ function addColonnade(o) {
     color: '#294b61', roughness: 0.22, metalness: 0.38, emissive: '#ffd18a', emissiveIntensity: 0
   });
   emissives.push({ mat: glassMat, vals: [0, 0.28, 1.2] });
-  const gm = new THREE.Mesh(new THREE.BoxGeometry(w - 7, floorH, d - 7), glassMat);
-  gm.position.set(x, baseY + floorH / 2, z);
-  gm.receiveShadow = true; buildTarget.group.add(gm); tagPick(gm, id);
+  if (!enterable) {
+    const gm = new THREE.Mesh(new THREE.BoxGeometry(w - 7, floorH, d - 7), glassMat);
+    gm.position.set(x, baseY + floorH / 2, z);
+    gm.receiveShadow = true; buildTarget.group.add(gm); tagPick(gm, id);
+  } else {
+    const ent = {
+      ...enterable,
+      theme: enterable.theme || enterTheme || 'colonnade',
+      title: enterable.title || name || '公共教学楼',
+      x, z, w: w - 7, d: d - 7, h: floorH, floors: 1, baseY, style: 'teach',
+      accent: enterable.accent || accent, seed,
+      doorSide: enterable.doorSide || (side >= 0 ? 'south' : 'north'),
+      doorW: enterable.doorW || 4.4,
+      doorH: enterable.doorH || 3.4,
+      ceilH: enterable.ceilH || 4.3,
+      solidAnchor: enterable.solidAnchor || { x, z }
+    };
+    buildEnterableInterior(ent);
+  }
 
   const cols = Math.max(6, Math.round(w / 8) + 1);
   const frontZ = z + side * (d / 2 - 1.0);
@@ -3683,6 +5244,7 @@ function buildZiboGroundDetail(group) {
     [-418, -202, 44, 52],   // 西北入口广场
     [203, 38, 126, 72],     // 中央礼仪轴铺装
     [30, -178, 44, 132],    // 北轴线步道
+    [191, -135.9, 74, 5.0], // 训练馆与工程训练中心之间巷道铺装
     [-288, 48, 96, 92]      // 大学生活动中心前场
   ];
   for (const [px, pz, pw, pd] of plazas) addGroundPlane(group, pw, pd, pavingMat, px, pz, 0.016, 4);
@@ -3844,26 +5406,46 @@ function buildZiboLibrary(group) {
   addSlab({ ...podiumOpts, x: 36, z: -30, w: 48, d: 36, h: podiumH, floors: 4, units: false, seed: 302 });
   addSlab({ ...podiumOpts, x: 36, z: 30, w: 48, d: 36, h: podiumH, floors: 4, units: false, seed: 303 });
 
-  // 中央玻璃中庭（朝东）
+  // 中央玻璃中庭（朝东，东立面开主入口门洞）
   const atriumW = 42, atriumD = 24, atriumH = 20.6;
   const atFront = makeFacadeMaps(atriumW, atriumH, 5, { style: 'curtain', noName: true, lit: 0.5, seed: 311, em: [0, 0.35, 1.3] });
   const atSide = makeFacadeMaps(atriumD, atriumH, 5, { style: 'curtain', noName: true, lit: 0.5, seed: 312, em: [0, 0.35, 1.3] });
   for (const m of [atFront.mat, atSide.mat]) { m.roughness = 0.22; m.metalness = 0.42; }
+  const atSideCut = cutFacadeMaterial(atSide.mat, atriumD, atriumH, 4.6, 0.12 + 3.85, [0, 0.35, 1.3]);
   const atRoof = roofMat('#cfd3d0');
-  const atrium = new THREE.Mesh(new THREE.BoxGeometry(atriumW, atriumH, atriumD), [atSide.mat, atSide.mat, atRoof, atRoof, atFront.mat, atFront.mat]);
+  const atrium = new THREE.Mesh(new THREE.BoxGeometry(atriumW, atriumH, atriumD), [atSideCut, atSide.mat, atRoof, atRoof, atFront.mat, atFront.mat]);
   atrium.position.set(33, baseY + atriumH / 2, 0);
   atrium.castShadow = true; g.add(atrium); tagPick(atrium, id);
 
-  // 中庭白色竖梃与横带
+  // 中庭白色竖梃与横带（中央留出门洞）
   for (let i = 0; i < 7; i++) {
     const z = -10.2 + i * 3.4;
+    if (Math.abs(z) < 0.2) continue;
     const fin = new THREE.Mesh(new THREE.BoxGeometry(0.62, atriumH - 0.6, 0.72), sharedMats.white);
-    fin.position.set(54.15, baseY + atriumH / 2, z); fin.castShadow = true; g.add(fin); tagPick(fin, id);
+    fin.position.set(54.15, baseY + 10.6, z); fin.castShadow = true; g.add(fin); tagPick(fin, id);
   }
   for (const yy of [6.3, 12.6, 19.2]) {
     const band = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.5, atriumD + 0.4), sharedMats.white);
     band.position.set(54.15, baseY + yy, 0); g.add(band); tagPick(band, id);
   }
+  // 中庭东侧主入口门套、门槛与雨棚下灯带
+  {
+    const portalMat = new THREE.MeshStandardMaterial({ color: '#343a3b', roughness: 0.46, metalness: 0.35 });
+    const frameY = baseY + 0.12 + 3.85;
+    for (const sz of [-1, 1]) {
+      const jamb = new THREE.Mesh(new THREE.BoxGeometry(0.95, 3.95, 0.28), portalMat);
+      jamb.position.set(54.22, baseY + 0.12 + 1.96, sz * 2.46); jamb.castShadow = true; g.add(jamb); tagPick(jamb, id);
+    }
+    const lintel = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.34, 5.36), portalMat);
+    lintel.position.set(54.22, frameY + 0.16, 0); lintel.castShadow = true; g.add(lintel); tagPick(lintel, id);
+    const trim = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.09, 5.6), accentMat('#9c7a4a'));
+    trim.position.set(54.28, frameY + 0.38, 0); g.add(trim); tagPick(trim, id);
+    const sill = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.12, 4.9), sharedMats.stoneDark);
+    sill.position.set(54.15, baseY + 0.06, 0); g.add(sill); tagPick(sill, id);
+    const glow = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.1, 4.4), new THREE.MeshBasicMaterial({ color: '#ffe7b0', toneMapped: false }));
+    glow.position.set(54.7, frameY + 0.02, 0); g.add(glow);
+  }
+  buildLibraryLobbyInterior(group, baseY);
   // 入口雨棚与立柱
   const canopy = new THREE.Mesh(new THREE.BoxGeometry(12.5, 0.62, 31), sharedMats.white);
   canopy.position.set(60.0, baseY + 6.9, 0); canopy.castShadow = true; g.add(canopy); tagPick(canopy, id);
@@ -3986,6 +5568,171 @@ function buildZiboLibrary(group) {
   EXCL.push({ x: 30, z: 40, w: 144, d: 122 });
 }
 
+/* 图书馆一层中庭大厅：通高玻璃中庭内可步行进入，含主题墙、木质阶梯交流区、书架墙、借阅台与休闲阅览区 */
+function buildLibraryLobbyInterior(parent, baseY) {
+  const room = new THREE.Group();
+  room.name = '图书馆 · 一层大厅';
+  const fy = baseY + 0.12; // 1.52
+  const cx = 63, cz = 40;
+  const obstacles = [];
+  const wood = iMat('#a5784a', 0.72);
+  // 地面：石材拼花 + 中央木地板阅读岛 + 入口地毯
+  iBox(room, 41.2, 0.12, 23.2, cx, fy - 0.06, cz, getInteriorFloorMat('terrazzo', 41, 23));
+  iBox(room, 11.6, 0.05, 8.6, 71.0, fy + 0.025, 40, getInteriorFloorMat('wood', 12, 9));
+  iBox(room, 6.6, 0.04, 2.9, 80.0, fy + 0.035, 40, iMat('#2e4d47', 0.9, 0.02, 0.1));
+  // 天花与天窗采光带
+  iBox(room, 41.2, 0.16, 23.2, cx, 21.86, cz, iMat('#eef0ea', 0.9, 0.01, 0.22));
+  const skylight = iGlow('#e6f5ff');
+  for (const sx of [-9.5, 0, 9.5]) {
+    iBox(room, 6.0, 0.06, 17.5, cx + sx, 21.74, 40, skylight);
+    iBox(room, 0.22, 0.16, 18.4, cx + sx - 3.2, 21.72, 40, iMat('#ccd1cf', 0.5, 0.25, 0.1));
+    iBox(room, 0.22, 0.16, 18.4, cx + sx + 3.2, 21.72, 40, iMat('#ccd1cf', 0.5, 0.25, 0.1));
+  }
+  const beam = iMat('#9aa3a5', 0.45, 0.45, 0.06);
+  for (const sx of [48.5, 57.5, 66.5, 75.5, 84 - 1.5]) iBox(room, 0.32, 0.42, 23.0, sx, 21.35, 40, beam);
+  // 高空中庭吊灯
+  for (const px of [55, 63, 71]) for (const pz of [34.5, 45.5]) {
+    iCyl(room, 0.045, 6.6, px, 18.2, pz, iMat('#454c4e', 0.4, 0.45));
+    iCyl(room, 1.35, 0.2, px, 14.86, pz, iMat('#c7a870', 0.5, 0.25, 0.15), true);
+    iCyl(room, 1.05, 0.06, px, 14.72, pz, iGlow('#fff1cf'), true);
+  }
+  // ---------- 中庭围护：西/北/南实墙 + 东侧室内玻璃幕墙 ----------
+  {
+    const wallMat = iMat('#e8e2d5', 0.92, 0.01, 0.2);
+    const woodTrim = iMat('#8d6b46', 0.72, 0.04, 0.08);
+    const wallTop = 21.86, wallH = wallTop - fy, wallYc = (fy + wallTop) / 2;
+    iBox(room, 0.24, wallH, 23.3, 42.28, wallYc, 40, wallMat);
+    iBox(room, 41.4, wallH, 0.24, 63, wallYc, 28.50, wallMat);
+    iBox(room, 41.4, wallH, 0.24, 63, wallYc, 51.72, wallMat);
+    // 木护墙与腰线
+    iBox(room, 0.08, 1.35, 23.0, 42.43, fy + 0.675, 40, woodTrim);
+    iBox(room, 41.1, 1.35, 0.08, 63, fy + 0.675, 28.665, woodTrim);
+    iBox(room, 41.1, 1.35, 0.08, 63, fy + 0.675, 51.555, woodTrim);
+    iBox(room, 0.12, 0.34, 22.9, 42.45, fy + 12.6, 40, woodTrim);
+    iBox(room, 41.0, 0.34, 0.12, 63, fy + 12.6, 28.675, woodTrim);
+    iBox(room, 41.0, 0.34, 0.12, 63, fy + 12.6, 51.545, woodTrim);
+    // 顶部檐口线
+    for (const yy of [wallTop - 0.22, wallTop - 0.5]) {
+      iBox(room, 0.1, 0.14, 23.0, 42.39, yy, 40, woodTrim);
+      iBox(room, 41.1, 0.14, 0.1, 63, yy, 28.63, woodTrim);
+      iBox(room, 41.1, 0.14, 0.1, 63, yy, 51.59, woodTrim);
+    }
+    // 高侧采光内窗
+    iWindow(room, 42.50, fy + 16.45, 40, 8.6, 3.2, 'z', 1);
+    iWindow(room, 42.50, fy + 7.9, 31.3, 3.6, 6.8, 'z', 1);
+    iWindow(room, 42.50, fy + 7.9, 48.7, 3.6, 6.8, 'z', 1);
+    iWindow(room, 51.0, fy + 16.45, 28.665, 9.0, 3.2, 'x', 1);
+    iWindow(room, 68.0, fy + 16.45, 28.665, 10.4, 3.2, 'x', 1);
+    iWindow(room, 78.9, fy + 16.45, 28.665, 7.0, 3.2, 'x', 1);
+    for (const wx of [48.2, 58.0, 67.8, 77.6]) iWindow(room, wx, fy + 16.45, 51.55, 7.4, 3.2, 'x', -1);
+    // 东侧室内玻璃幕墙（通高，中央留门洞）
+    const libGlass = new THREE.MeshStandardMaterial({
+      color: '#9ec4d4', roughness: 0.1, metalness: 0.28, transparent: true, opacity: 0.22,
+      side: THREE.DoubleSide, depthWrite: false, emissive: '#5a808e', emissiveIntensity: 0.16
+    });
+    const gx = 83.58, doorTop = fy + 3.85;
+    iBox(room, 0.07, wallH, 9.08, gx, wallYc, 33.16, libGlass);
+    iBox(room, 0.07, wallH, 9.30, gx, wallYc, 46.95, libGlass);
+    iBox(room, 0.07, wallTop - doorTop, 4.6, gx, (doorTop + wallTop) / 2, 40, libGlass);
+    const mullW = iMat('#eceae3', 0.55, 0.05, 0.14), portalM = iMat('#343a3b', 0.46, 0.35);
+    for (const mz of [29.2, 31.8, 34.5, 37.45, 42.55, 45.5, 48.2, 51.0]) iBox(room, 0.2, wallH, 0.18, 83.46, wallYc, mz, mullW);
+    for (const my of [6.7, 12.6, 18.8]) iBox(room, 0.22, 0.18, 22.9, 83.46, my, 40.1, mullW);
+    iBox(room, 0.22, 0.14, 9.08, 83.46, fy + 0.07, 33.16, portalM);
+    iBox(room, 0.22, 0.14, 9.30, 83.46, fy + 0.07, 46.95, portalM);
+    // 室内门套
+    for (const sz of [-1, 1]) iBox(room, 0.46, doorTop - fy, 0.28, 83.42, (fy + doorTop) / 2, 40 + sz * 2.17, portalM);
+    iBox(room, 0.46, 0.28, 4.62, 83.42, doorTop - 0.14, 40, portalM);
+    iBox(room, 0.5, 0.09, 4.86, 83.42, doorTop + 0.05, 40, iMat('#9c7a4a', 0.6));
+  }
+  // 西侧主题景墙 + 图书馆标识
+  iFeatureWall(room, 42.48, fy, 40, 12.4, 12.2, 'z', 1, '#9c7a4a');
+  iSign(room, '图书馆', '山东农业工程学院 · 图书借阅与学习中心', 8.2, 2.1, 42.88, fy + 6.1, 40, Math.PI / 2, { w: 800, h: 200 });
+  iSign(room, 'LIBRARY', '', 3.0, 0.5, 42.88, fy + 4.8, 40, Math.PI / 2, { w: 360, h: 74, bg1: '#8c6a3e', bg2: '#6f5230' });
+  // 借阅服务台
+  const deskX = 49.0, deskZ = 44.6;
+  iDesk(room, deskX, fy, deskZ, 4.6, 1.15, '#2f5b52', 1);
+  obstacles.push({ x0: deskX - 2.4, x1: deskX + 2.4, z0: deskZ - 0.78, z1: deskZ + 0.78 });
+  // 北侧木质阶梯交流区（拾级而上）
+  const tierW = 15.0, tierX = 68.0;
+  for (let i = 0; i < 4; i++) {
+    const tz = 33.95 - i * 1.08;
+    const th = 0.42 * (i + 1);
+    iBox(room, tierW, th, 1.1, tierX, fy + th / 2, tz, wood);
+    iBox(room, tierW + 0.08, 0.1, 1.16, tierX, fy + th + 0.04, tz, iMat('#c79a63', 0.7, 0.03, 0.08));
+    for (let k = 0; k < 5; k++) {
+      const col = ['#355f5a', '#b25a3c', '#d0a148', '#4b6f7e', '#8d6b4d'][(k + i) % 5];
+      iBox(room, 1.65, 0.16, 0.72, tierX - 5.6 + k * 2.8, fy + th + 0.17, tz, iMat(col, 0.86, 0.02, 0.08));
+    }
+  }
+  obstacles.push({ x0: tierX - tierW / 2 - 0.1, x1: tierX + tierW / 2 + 0.1, z0: 29.7, z1: 34.6 });
+  iFeatureWall(room, tierX, fy + 0.2, 28.82, 16.6, 11.2, 'x', 1, '#9c7a4a');
+  iSign(room, '阶梯交流区', 'READING STEPS · 阅读与分享', 5.4, 1.05, tierX, fy + 6.25, 29.05, 0, { w: 600, h: 130 });
+  // 南墙书架带
+  for (let i = 0; i < 6; i++) {
+    const bx = 46.2 + i * 2.72;
+    iShelf(room, bx, fy, 50.92, 2.55, 0.5, 3.0, true, -1);
+    iBox(room, 2.55, 0.1, 0.56, bx, fy + 3.05, 50.92, iMat('#c79a63', 0.72));
+  }
+  obstacles.push({ x0: 44.8, x1: 60.1, z0: 50.35, z1: 51.3 });
+  iSign(room, '图书阅览区', '', 3.6, 0.62, 52.4, fy + 3.68, 50.6, Math.PI, { w: 480, h: 90, bg1: '#8c6a3e', bg2: '#6f5230' });
+  // 东南角休闲阅览桌椅
+  const readZ = 46.6;
+  for (const rx of [66.5, 73.2]) {
+    iTable(room, rx, fy, readZ, 2.2, 1.05, '#9b6f45');
+    iChair(room, rx - 0.6, fy, readZ - 0.82, 0, -1, '#3e5f58');
+    iChair(room, rx + 0.6, fy, readZ - 0.82, 0, -1, '#3e5f58');
+    iChair(room, rx - 0.6, fy, readZ + 0.82, 0, 1, '#3e5f58');
+    iChair(room, rx + 0.6, fy, readZ + 0.82, 0, 1, '#3e5f58');
+    iBox(room, 0.5, 0.04, 0.34, rx - 0.4, fy + 0.81, readZ, iMat('#e9e3d4', 0.7));
+    iBox(room, 0.34, 0.05, 0.26, rx + 0.45, fy + 0.81, readZ, iMat('#395a6b', 0.7));
+    obstacles.push({ x0: rx - 1.32, x1: rx + 1.32, z0: readZ - 0.95, z1: readZ + 0.95 });
+  }
+  // 入口两侧自助借还与导览屏
+  for (const kz of [31.8, 48.2]) {
+    const kx = 79.6;
+    iBox(room, 0.9, 1.25, 0.62, kx, fy + 0.625, kz, iMat('#3b4749', 0.45, 0.35));
+    iBox(room, 0.72, 0.52, 0.05, kx - 0.3, fy + 1.45, kz, iMat('#252c2e', 0.4, 0.35));
+    iBox(room, 0.64, 0.42, 0.02, kx - 0.33, fy + 1.45, kz, iGlow('#cbe6f2'));
+    iSign(room, kz < 40 ? '自助借还' : '电子阅览', '', 1.4, 0.34, kx - 0.32, fy + 1.06, kz, -Math.PI / 2, { w: 260, h: 70, bg1: '#2f5b52', bg2: '#213f38' });
+    obstacles.push({ x0: kx - 0.58, x1: kx + 0.58, z0: kz - 0.5, z1: kz + 0.5 });
+  }
+  // 绿植点缀
+  for (const [px, pz, ps] of [[44.2, 30.2, 1.15], [44.2, 49.8, 1.15], [82.4, 30.4, 1.05], [82.4, 49.6, 1.05], [57.0, 38.2, 0.95], [57.0, 41.8, 0.95]]) {
+    iPlant(room, px, fy, pz, ps);
+    obstacles.push({ x0: px - 0.45, x1: px + 0.45, z0: pz - 0.45, z1: pz + 0.45 });
+  }
+  mergeStaticMeshes(room, 'library_hall');
+  parent.add(room);
+
+  // 进入范围：中庭大厅 + 东侧台阶与入口平台
+  const allowed = [
+    { x0: 42.55, x1: 83.45, z0: 28.55, z1: 51.45 },
+    { x0: 82.0, x1: Infinity, z0: 37.7, z1: 42.3 },
+    { x0: 90.55, x1: 107.0, z0: 21.2, z1: 58.8 }
+  ];
+  const floorAt = (x, z) => {
+    // 大厅室内地面
+    if (x >= 42.5 && x <= 84.1 && z >= 28.5 && z <= 51.5) return baseY + 0.12;
+    // 东侧入口平台与外墙前平台（台阶前）
+    if (x > 84.1 && x < 94.4 && z >= 21 && z <= 59) return baseY;
+    // 东侧大台阶（自东向西升高）
+    if (z >= 21 && z <= 59) {
+      if (x >= 94.4 && x < 97.6) return baseY;          // 1.40
+      if (x >= 97.6 && x < 100.7) return baseY - 0.35;  // 1.05
+      if (x >= 100.7 && x < 103.8) return baseY - 0.70; // 0.70
+      if (x >= 103.8 && x <= 107.0) return baseY - 1.05; // 0.35
+    }
+    return null;
+  };
+  ENTERABLE_BUILDINGS.push({
+    title: '图书馆',
+    anchor: { x: 30, z: 40 },
+    allowed, hard: obstacles, floorAt,
+    footOverride: { x0: -42.2, x1: 107.3, z0: -21.2, z1: 101.2 },
+    ex: null, foot: null, solidRef: null
+  });
+}
+
 function addActivityWedge(parent, o) {
   const { x, z, rot, len, wid, hl, hh, glass = true, seed = 1, id = 'activity' } = o;
   const roofMaterial = o.roofMat || roofMat('#c7ccc9');
@@ -4068,7 +5815,12 @@ function buildZiboGym(group) {
   const id = 'gym';
   addSlab({
     x: 242, z: -212, w: 72, d: 78, h: 16, floors: 4, style: 'gym', name: '体育馆',
-    accent: '#3f6a66', roof: '#b9bdb9', id, seed: 411, lit: 0.34, units: false
+    accent: '#3f6a66', roof: '#b9bdb9', id, seed: 411, lit: 0.34, units: false,
+    enterable: {
+      theme: 'gym', title: '体育馆', subtitle: '篮球主馆 · 赛事与训练',
+      accent: '#3f6a66', solidAnchor: { x: 242, z: -212 },
+      footOverride: { x0: 205.75, x1: 278.25, z0: -251.25, z1: -172.75 }
+    }
   });
   const cx = 242, cz = -212;
   const eaveY = 16.0, ridgeY = 25.4, halfW = 37.2, len = 80.4;
@@ -4162,13 +5914,19 @@ function buildZiboGym(group) {
   }
   louvers.instanceMatrix.needsUpdate = true;
   group.add(louvers); tagPick(louvers, id);
-  // 训练馆
+  // 训练馆（与西侧体育馆留出间距，避免两馆实体互相穿插）
   addSlab({
-    x: 192, z: -166, w: 48, d: 54, h: 13, floors: 3, style: 'gym', name: '训练馆',
-    accent: '#3f6a66', roof: '#c2c5c2', id, seed: 412, lit: 0.3, units: true
+    x: 181, z: -166, w: 48, d: 54, h: 13, floors: 3, style: 'gym', name: '训练馆',
+    accent: '#3f6a66', roof: '#c2c5c2', id, seed: 412, lit: 0.3, units: true,
+    enterable: {
+      theme: 'training', title: '训练馆', subtitle: '综合训练厅 · TRAINING HALL',
+      accent: '#3f6a66', solidAnchor: { x: 181, z: -166 },
+      footOverride: { x0: 156.75, x1: 205.25, z0: -193.25, z1: -138.75 },
+      extraAllowed: [{ x0: 152, x1: 232, z0: -138.8, z1: -132.6 }]
+    }
   });
   EXCL.push({ x: 242, z: -212, w: 84, d: 90 });
-  EXCL.push({ x: 192, z: -166, w: 58, d: 62 });
+  EXCL.push({ x: 181, z: -166, w: 58, d: 62 });
 }
 
 function buildZiboCanteenHexiang(group) {
@@ -4177,7 +5935,18 @@ function buildZiboCanteenHexiang(group) {
   // 让整座餐厅完全退出流苏大道（道路中心 z≈-114，北缘 z≈-119.5）。
   addSlab({
     x: -139, z: -164, w: 60, d: 34, h: 15, floors: 3, style: 'canteen', name: '禾香苑',
-    accent: '#3f6d6a', roof: '#c2c4c0', id, seed: 500, lit: 0.44
+    accent: '#3f6d6a', roof: '#c2c4c0', id, seed: 500, lit: 0.44, entrance: false,
+    enterable: {
+      theme: 'canteen', title: '禾香苑', subtitle: '第一餐厅 · 就餐大厅',
+      accent: '#3f6d6a', doorSide: 'east', doorZ: -164,
+      solidAnchor: { x: -141, z: -156 },
+      extraFloor: (x, z) => {
+        if (Math.abs(z + 164) > 3.1) return null;
+        if (x > -108.75 && x <= -103.7) return 0.30;
+        if (x > -103.7 && x <= -103.3) return 0.14;
+        return null;
+      }
+    }
   });
   // 临街前场石材平台
   const terraceMat = new THREE.MeshStandardMaterial({ color: '#d9d3c5', roughness: 0.92, metalness: 0 });
@@ -4211,32 +5980,62 @@ function buildZiboBuildings(group) {
   buildZiboGym(group);
 
   /* ---------- 公共教学组团 ---------- */
-  addColonnade({ x: 201, z: -32, w: 118, d: 36, h: 21, floors: 5, name: '公共教学北楼', side: 1, id: 'teaching_n', seed: 701, accent: '#3f7259' });
-  addColonnade({ x: 201, z: 92, w: 120, d: 36, h: 21, floors: 5, name: '公共教学南楼', side: -1, id: 'teaching_s', seed: 702, accent: '#3f7259' });
+  addColonnade({
+    x: 201, z: -32, w: 118, d: 36, h: 21, floors: 5, name: '公共教学北楼', side: 1, id: 'teaching_n', seed: 701, accent: '#3f7259',
+    enterable: { title: '公共教学北楼', subtitle: '教学服务大厅 · 共享学习空间', accent: '#3f7259', solidAnchor: { x: 201, z: -32 } }
+  });
+  addColonnade({
+    x: 201, z: 92, w: 120, d: 36, h: 21, floors: 5, name: '公共教学南楼', side: -1, id: 'teaching_s', seed: 702, accent: '#3f7259',
+    enterable: { title: '公共教学南楼', subtitle: '教学服务大厅 · 共享学习空间', accent: '#3f7259', solidAnchor: { x: 201, z: 92 } }
+  });
   EXCL.push({ x: 201, z: -32, w: 126, d: 44 }, { x: 201, z: 92, w: 128, d: 44 });
 
-  addSlab({ x: 336, z: -29, w: 58, d: 36, h: 23, floors: 5, style: 'admin', name: '行政楼', accent: '#a56a4f', roof: '#c6c2b8', id: 'admin', seed: 703, stripe: true, lit: 0.42 });
+  addSlab({
+    x: 336, z: -29, w: 58, d: 36, h: 23, floors: 5, style: 'admin', name: '行政楼', accent: '#a56a4f', roof: '#c6c2b8', id: 'admin', seed: 703, stripe: true, lit: 0.42,
+    enterable: { theme: 'admin', title: '行政楼', subtitle: '行政服务大厅 · ADMINISTRATION HALL', accent: '#a56a4f', solidAnchor: { x: 336, z: -29 } }
+  });
   EXCL.push({ x: 336, z: -29, w: 62, d: 40 });
-  addUBlock({ x: 336, z: 97, w: 58, d: 40, h: 22, floors: 5, style: 'lab', open: 'south', wt: 11, accent: '#3b6b64', roof: '#bdc1bf', id: 'lab', seed: 704, lit: 0.42 });
+  addUBlock({
+    x: 336, z: 97, w: 58, d: 40, h: 22, floors: 5, style: 'lab', open: 'south', wt: 11, accent: '#3b6b64', roof: '#bdc1bf', id: 'lab', seed: 704, lit: 0.42,
+    enterable: { theme: 'lab', title: '实验楼', subtitle: '创新实验大厅 · LAB & INNOVATION', accent: '#3b6b64' }
+  });
   EXCL.push({ x: 336, z: 97, w: 62, d: 44 });
 
   /* ---------- 理工 / 文法组团 ---------- */
-  addUBlock({ x: -28, z: -200, w: 60, d: 64, h: 21, floors: 5, style: 'teach', open: 'south', wt: 14, accent: '#3c6d5b', roof: '#bcc0bc', id: 'mingde', seed: 711 });
+  addUBlock({
+    x: -28, z: -200, w: 60, d: 64, h: 21, floors: 5, style: 'teach', open: 'south', wt: 14, accent: '#3c6d5b', roof: '#bcc0bc', id: 'mingde', seed: 711,
+    enterable: { title: '明德楼', subtitle: '理工西楼 · 教学与公共空间', accent: '#3c6d5b', roomBase: 101 }
+  });
   EXCL.push({ x: -28, z: -200, w: 64, d: 68 });
-  addUBlock({ x: 88, z: -195, w: 60, d: 64, h: 21, floors: 5, style: 'teach', open: 'south', wt: 14, accent: '#3c6d5b', roof: '#bcc0bc', id: 'duxing', seed: 712 });
+  addUBlock({
+    x: 88, z: -195, w: 60, d: 64, h: 21, floors: 5, style: 'teach', open: 'south', wt: 14, accent: '#3c6d5b', roof: '#bcc0bc', id: 'duxing', seed: 712,
+    enterable: { title: '笃行楼', subtitle: '理工东楼 · 教学与公共空间', accent: '#3c6d5b', roomBase: 101 }
+  });
   EXCL.push({ x: 88, z: -195, w: 64, d: 68 });
-  addUBlock({ x: -22, z: 225, w: 58, d: 64, h: 21, floors: 5, style: 'teach', open: 'south', wt: 14, accent: '#3c6d5b', roof: '#bcc0bc', id: 'boxue', seed: 713 });
+  addUBlock({
+    x: -22, z: 225, w: 58, d: 64, h: 21, floors: 5, style: 'teach', open: 'south', wt: 14, accent: '#3c6d5b', roof: '#bcc0bc', id: 'boxue', seed: 713,
+    enterable: { title: '博学楼', subtitle: '文法院系西楼 · 教学与公共空间', accent: '#3c6d5b', roomBase: 101 }
+  });
   EXCL.push({ x: -22, z: 225, w: 62, d: 68 });
-  addUBlock({ x: 81, z: 228, w: 60, d: 62, h: 21, floors: 5, style: 'teach', open: 'south', wt: 14, accent: '#3c6d5b', roof: '#bcc0bc', id: 'bowen', seed: 714 });
+  addUBlock({
+    x: 81, z: 228, w: 60, d: 62, h: 21, floors: 5, style: 'teach', open: 'south', wt: 14, accent: '#3c6d5b', roof: '#bcc0bc', id: 'bowen', seed: 714,
+    enterable: { title: '博文楼', subtitle: '文法院系东楼 · 教学与公共空间', accent: '#3c6d5b', roomBase: 101 }
+  });
   EXCL.push({ x: 81, z: 228, w: 64, d: 66 });
 
   /* ---------- 工程训练中心 ---------- */
-  addSlab({ x: 216, z: -116, w: 80, d: 40, h: 18, floors: 4, style: 'lab', name: '工程训练中心', accent: '#3d6f8b', roof: '#bdc1bf', id: 'engtrain', seed: 721, lit: 0.4, stripe: true });
-  EXCL.push({ x: 216, z: -116, w: 86, d: 46 });
+  addSlab({
+    x: 216, z: -113, w: 80, d: 40, h: 18, floors: 4, style: 'lab', name: '工程训练中心', accent: '#3d6f8b', roof: '#bdc1bf', id: 'engtrain', seed: 721, lit: 0.4, stripe: true,
+    enterable: { theme: 'engtrain', title: '工程训练中心', subtitle: '工程实训大厅 · ENGINEERING TRAINING', accent: '#3d6f8b', solidAnchor: { x: 216, z: -113 }, extraAllowed: [{ x0: 166, x1: 266, z0: -141.9, z1: -133.0 }] }
+  });
+  EXCL.push({ x: 216, z: -113, w: 86, d: 46 });
 
   /* ---------- 餐厅 ---------- */
   buildZiboCanteenHexiang(group);
-  addSlab({ x: -139, z: 113, w: 58, d: 36, h: 18, floors: 4, style: 'canteen', name: '丰味园', accent: '#3f6d6a', roof: '#c2c4c0', id: 'fengwei', seed: 510, lit: 0.44 });
+  addSlab({
+    x: -139, z: 113, w: 58, d: 36, h: 18, floors: 4, style: 'canteen', name: '丰味园', accent: '#3f6d6a', roof: '#c2c4c0', id: 'fengwei', seed: 510, lit: 0.44,
+    enterable: { theme: 'canteen', title: '丰味园', subtitle: '学生餐厅 · 风味美食', accent: '#3f6d6a', solidAnchor: { x: -139, z: 113 } }
+  });
   EXCL.push({ x: -139, z: 113, w: 64, d: 42 });
 
   /* ---------- 学生公寓：北区 1—5 号 ---------- */
@@ -4266,7 +6065,10 @@ function buildZiboBuildings(group) {
   EXCL.push({ x: -406, z: -262, w: 58, d: 72 });
   addSlab({ x: -392, z: -214, w: 48, d: 30, h: 27, floors: 8, style: 'tower', name: '教师公寓', accent: '#8b6a55', roof: '#b9b7ae', id: 'dorm_north', seed: 732, lit: 0.38 });
   EXCL.push({ x: -392, z: -214, w: 52, d: 34 });
-  addSlab({ x: -409, z: -165, w: 48, d: 32, h: 15, floors: 4, style: 'teach', name: '后勤楼', accent: '#587c69', roof: '#bcc0bd', id: 'logistics', seed: 733, lit: 0.38 });
+  addSlab({
+    x: -409, z: -165, w: 48, d: 32, h: 15, floors: 4, style: 'teach', name: '后勤楼', accent: '#587c69', roof: '#bcc0bd', id: 'logistics', seed: 733, lit: 0.38,
+    enterable: { theme: 'logistics', title: '后勤楼', subtitle: '后勤服务大厅 · LOGISTICS SERVICE', accent: '#587c69', solidAnchor: { x: -409, z: -165 } }
+  });
   EXCL.push({ x: -409, z: -165, w: 52, d: 36 });
 
   /* ---------- 四座校门 ---------- */
@@ -6120,7 +7922,7 @@ const ZIBO_LANDMARKS = [
   },
   {
     id: 'engtrain', name: '工程训练中心', en: 'ENGINEERING TRAINING CENTER', cat: '教学科研',
-    x: 216, z: -116, r: 46, ringY: 1.4, pinY: 19.8,
+    x: 216, z: -113, r: 46, ringY: 1.4, pinY: 19.8,
     cam: [298, 54, -152], target: [214, 8, -114],
     desc: '4 层大跨度工程实训建筑，位于北区东侧、体育馆与笃行楼之间。内部布置金工、电工电子、智能制造等实训车间与创新工坊；立面以水平长窗与蓝灰色遮阳带强调实训空间的秩序感。',
     facts: [['层数', '4 层'], ['尺寸', '约 80 × 40 m'], ['功能', '工程实训 / 创新工坊'], ['位置', '北区东侧 · 体育馆南']]
@@ -6283,6 +8085,16 @@ function buildZiboCampus() {
   buildZiboBuildings(group);
   // 小游戏碰撞体：只取建筑/校门阶段的 EXCL，避免把广场、草坪和运动场的植被留白区当成障碍
   campus.solids = EXCL.map(e => ({ ...e }));
+  attachEnterableSolids();
+  for (const en of ENTERABLE_BUILDINGS) {
+    if (!en.ex) continue;
+    const idx = EXCL.indexOf(en.ex);
+    if (idx >= 0 && campus.solids[idx]) {
+      en.solidRef = campus.solids[idx];
+      campus.solids[idx].enter = en;
+    }
+  }
+  campus.enterables = ENTERABLE_BUILDINGS.filter(en => en.ex);
   // 建筑阶段新增的顶层对象（用于小游戏按 EXCL 归组为可炸毁建筑）
   campus.buildingObjects = group.children.slice(buildingChildStart);
   campus.roads = roads.map(r => ({ w: r.w, pts: r.pts.map(p => p.slice()) }));
@@ -7399,18 +9211,36 @@ function northGateBlocks(x, z, pad = GAME_PLAYER_R) {
 function gameBlocked(x, z, pad = GAME_PLAYER_R) {
   if (!pointInPoly(x, z, ZIBO_BOUNDARY)) return true;
   if (distToPolygonEdge(x, z, ZIBO_BOUNDARY) < 1.9) return true;
-  if (pointInPoly(x, z, ZIBO_LAKE)) return true;
   const solids = (campuses.zibo && campuses.zibo.solids) || [];
+  if (pointInPoly(x, z, ZIBO_LAKE)) {
+    let inEnterable = false;
+    for (const e of solids) {
+      if (e.destroyed || e.gate || e.r || !e.enter) continue;
+      const f = e.enter.foot;
+      if (!f) continue;
+      if (x >= f.x0 - pad && x <= f.x1 + pad && z >= f.z0 - pad && z <= f.z1 + pad && !enterableBlocked(x, z, pad, e.enter)) { inEnterable = true; break; }
+    }
+    if (!inEnterable) return true;
+  }
   for (const e of solids) {
     if (e.destroyed) continue;
     if (e.gate) { if (northGateBlocks(x, z, pad)) return true; continue; }
     if (e.r) {
       if (Math.hypot(x - e.x, z - e.z) < e.r + pad) return true;
     } else if (Math.abs(x - e.x) < e.w / 2 + pad && Math.abs(z - e.z) < e.d / 2 + pad) {
-      return true;
+      if (e.enter) {
+        if (enterableBlocked(x, z, pad, e.enter)) return true;
+      } else {
+        return true;
+      }
     }
   }
   return false;
+}
+
+/* 综合地面高度（地形 + 可进入建筑室内/台阶与平台） */
+function gameGroundY(x, z) {
+  return Math.max(ziboGroundY(x, z), gameFloorZoneY(x, z));
 }
 
 function findFreeGameSpot(x, z, pad = 1.0) {
@@ -10598,7 +12428,7 @@ function resetGameState() {
   g.kickPitch = 0; g.kickYaw = 0; g.zoom = false; g.winOrbit = 0;
   g.look.yaw = start.yaw; g.look.pitch = -0.08; g.look.locked = false;
   g.aimAccum = 0; g.aimBuilding = null; g.aimDist = 0; g.aimText = '';
-  p.x = start.x; p.z = start.z; p.y = ziboGroundY(start.x, start.z) + GAME_LIFT;
+  p.x = start.x; p.z = start.z; p.y = gameGroundY(start.x, start.z) + GAME_LIFT;
   p.vx = 0; p.vz = 0; p.vy = 0; p.yaw = start.yaw; p.onGround = true; p.walkPhase = 0; p.moveAmt = 0; p.landT = 0; p.coyote = 0; p.sprint = false;
   g.time = 0; g.distance = 0; g.collected = 0; g.won = false; g.winOpen = false; g.winTimer = 0; g.result = null;
   document.body.classList.remove('win-open');
@@ -10636,7 +12466,7 @@ function resetGameState() {
   }
   if (g.ringFx) {
     g.ringFx.visible = true;
-    g.ringFx.position.set(p.x, ziboGroundY(p.x, p.z) + GAME_LIFT + 0.035, p.z);
+    g.ringFx.position.set(p.x, gameGroundY(p.x, p.z) + GAME_LIFT + 0.035, p.z);
     g.ringFx.scale.setScalar(1);
   }
 }
@@ -10647,12 +12477,12 @@ function resetGame(useIntro = false) {
   const g = game, p = g.player, start = GAME_START;
   g.jump = null;
   g.intro = 1; g.introDur = 0;
-  p.x = start.x; p.z = start.z; p.y = ziboGroundY(start.x, start.z) + GAME_LIFT;
+  p.x = start.x; p.z = start.z; p.y = gameGroundY(start.x, start.z) + GAME_LIFT;
   p.vx = 0; p.vz = 0; p.vy = 0; p.onGround = true; p.landT = 0; p.yaw = start.yaw;
   g.look.yaw = start.yaw; g.look.pitch = -0.07; g.look.locked = false;
   controls.enabled = false;
   if (g.chute) g.chute.visible = false;
-  if (g.ringFx) { g.ringFx.visible = true; g.ringFx.position.set(p.x, ziboGroundY(p.x, p.z) + GAME_LIFT + 0.035, p.z); }
+  if (g.ringFx) { g.ringFx.visible = true; g.ringFx.position.set(p.x, gameGroundY(p.x, p.z) + GAME_LIFT + 0.035, p.z); }
   if (g.avatar) {
     const a = g.avatar;
     a.group.position.set(p.x, p.y, p.z); a.group.rotation.y = p.yaw; a.group.visible = true;
@@ -11016,9 +12846,9 @@ function updateGameAvatar(dt, t) {
   if (a.head) a.head.rotation.x = clamp((game.look.pitch + game.kickPitch) * 0.16, -0.16, 0.18) - clamp(sp * 0.005, 0, 0.045);
 
   // 地面投影与光圈
-  const gy = ziboGroundY(p.x, p.z) + GAME_LIFT + 0.035;
+  const gy = gameGroundY(p.x, p.z) + GAME_LIFT + 0.035;
   game.ringFx.position.set(p.x, gy, p.z);
-  const airH = Math.max(0, p.y - (ziboGroundY(p.x, p.z) + GAME_LIFT));
+  const airH = Math.max(0, p.y - (gameGroundY(p.x, p.z) + GAME_LIFT));
   const f = clamp(1 - airH * 0.13, 0.55, 1);
   game.ringFx.scale.setScalar(f);
   game.ringFx.userData.ring.rotation.z = t * 0.5;
@@ -11137,7 +12967,7 @@ function updateGame(dt) {
     g.distance += Math.hypot(p.x - ox, p.z - oz) * 0.82;
 
     // 竖直物理：重力、落地缓冲与冲击震动
-    const groundY = ziboGroundY(p.x, p.z) + GAME_LIFT;
+    const groundY = gameGroundY(p.x, p.z) + GAME_LIFT;
     if (p.onGround) {
       if (p.y > groundY + 0.35) p.onGround = false;
       else p.y = groundY;
@@ -11251,7 +13081,11 @@ function cameraInsideGameSolid(x, z, pad) {
     if (e.r) {
       if (Math.hypot(x - e.x, z - e.z) < e.r + pad) return true;
     } else if (Math.abs(x - e.x) < e.w / 2 + pad && Math.abs(z - e.z) < e.d / 2 + pad) {
-      return true;
+      if (e.enter) {
+        if (enterableBlocked(x, z, pad, e.enter)) return true;
+      } else {
+        return true;
+      }
     }
   }
   return false;
@@ -11495,7 +13329,7 @@ function initCampusGame() {
   // 8 枚校园徽章（落在避开建筑、水域与边界的可到达位置）
   game.orbs = GAME_ORB_DEFS.map((d, i) => {
     const spot = findFreeGameSpot(d.x, d.z, 1.0);
-    const gy = ziboGroundY(spot.x, spot.z) + GAME_LIFT;
+    const gy = gameGroundY(spot.x, spot.z) + GAME_LIFT;
     const baseY = gy + 1.55;
     const obj = buildOrbObject();
     obj.position.set(spot.x, baseY, spot.z);
@@ -11526,7 +13360,7 @@ function initCampusGame() {
     skipIntro: () => {
       const p = game.player;
       const spot = findFreeGameSpot(p.x, p.z, 0.9);
-      p.x = spot.x; p.z = spot.z; p.y = ziboGroundY(p.x, p.z) + GAME_LIFT; p.onGround = true; p.vy = 0;
+      p.x = spot.x; p.z = spot.z; p.y = gameGroundY(p.x, p.z) + GAME_LIFT; p.onGround = true; p.vy = 0;
       game.intro = 1;
       if (game.chute) game.chute.visible = false;
       if (game.ringFx) { game.ringFx.visible = true; game.ringFx.position.set(p.x, p.y + 0.035, p.z); }
@@ -11539,7 +13373,12 @@ function initCampusGame() {
       const b = game.buildings.find(v => v.id === id || v.name === id);
       if (b) damageBuilding(b, GAME_ROCKET_DMG, new THREE.Vector3(px != null ? px : b.center.x, py != null ? py : b.center.y, pz != null ? pz : b.center.z), new THREE.Vector3(0, 0, 1), { direct: true });
     },
-    sections: () => ({ count: game.sectionCount || 0, active: (game.sections || []).filter(s => !s.done).length, list: (game.sections || []).map(s => ({ name: s.b && s.b.name, cut: s.cut, bayW: s.bayW, depth: s.depth, Y0: s.Y0, Y1: s.Y1, done: s.done })) })
+    sections: () => ({ count: game.sectionCount || 0, active: (game.sections || []).filter(s => !s.done).length, list: (game.sections || []).map(s => ({ name: s.b && s.b.name, cut: s.cut, bayW: s.bayW, depth: s.depth, Y0: s.Y0, Y1: s.Y1, done: s.done })) }),
+    enterables: () => ENTERABLE_BUILDINGS.map(en => ({
+      title: en.title, anchor: en.anchor, hasSolid: !!en.solidRef, destroyed: !!(en.solidRef && en.solidRef.destroyed),
+      foot: en.foot, hard: (en.hard || []).length, allowed: (en.allowed || []).length, floorAt: !!en.floorAt
+    })),
+    probe: (x, z) => ({ blocked: gameBlocked(x, z, GAME_PLAYER_R), ground: gameGroundY(x, z), floor: gameFloorZoneY(x, z) })
   };
 }
 

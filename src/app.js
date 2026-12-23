@@ -5839,12 +5839,12 @@ function paintGeometryByY(geo, y0, y1, stops) {
 
 /* 网络爆火的“奶娃 / 奶蛙（NAIWA / Milky Frog）”：对照全网三视图与设计原则重做——
    黄油色（#F8D060）梨形身体、头身一体无脖子的顺滑轮廓、绿色眼圈（#83CC73）+ 纯黑瞳孔、
-   奶油色大肚皮、长臂渐变成深橄榄色“手套”、短腿大脚；RPG-7 斜挎在右侧，不挡脸 */
+   奶油色大肚皮、短粗手臂渐变成深橄榄色“手套”、短腿大脚；RPG-7 斜挎在右侧，不挡脸 */
 function buildGameAvatar() {
   const g = new THREE.Group();
   const body = new THREE.Group(); g.add(body);
 
-  const PEAR_X = 1.17, PEAR_Z = 0.95;
+  const PEAR_X = 1.20, PEAR_Z = 0.97;
   const mSkin = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.5, metalness: 0, vertexColors: true, emissive: '#c18716', emissiveIntensity: 0.3 });
   const mBelly = new THREE.MeshStandardMaterial({ color: '#fff1d2', roughness: 0.62, metalness: 0, emissive: '#6b4b1f', emissiveIntensity: 0.28 });
   const mFoot = new THREE.MeshStandardMaterial({ color: '#a19072', roughness: 0.8, metalness: 0 });
@@ -5853,9 +5853,9 @@ function buildGameAvatar() {
   const mFinger = new THREE.MeshStandardMaterial({ color: '#585039', roughness: 0.84, metalness: 0 });
 
   const pearPts = [
-    [0.0, 0.55], [0.13, 0.57], [0.27, 0.63], [0.40, 0.73], [0.49, 0.86], [0.535, 0.99],
-    [0.55, 1.12], [0.545, 1.25], [0.52, 1.38], [0.48, 1.50], [0.435, 1.61], [0.385, 1.71],
-    [0.335, 1.81], [0.295, 1.9], [0.262, 1.99], [0.22, 2.07], [0.155, 2.14], [0.078, 2.195], [0.0, 2.21]
+    [0.0, 0.45], [0.13, 0.47], [0.28, 0.53], [0.42, 0.63], [0.51, 0.76], [0.55, 0.90],
+    [0.565, 1.05], [0.555, 1.20], [0.535, 1.34], [0.495, 1.48], [0.45, 1.60], [0.40, 1.71],
+    [0.345, 1.81], [0.30, 1.9], [0.265, 1.99], [0.22, 2.07], [0.155, 2.14], [0.078, 2.195], [0.0, 2.21]
   ];
   const bodyR = y => {
     if (y <= pearPts[0][1]) return pearPts[0][0];
@@ -5870,14 +5870,14 @@ function buildGameAvatar() {
 
   // 梨形身体：头身一体、溜肩收顶、下腹最宽；横向加宽成奶娃的圆胖梨形
   const bodyGeo = new THREE.LatheGeometry(pearPts.map(p => new THREE.Vector2(p[0], p[1])), 44);
-  paintGeometryByY(bodyGeo, 0.55, 2.21, [[0, '#e4a93f'], [0.2, '#f0bc4c'], [0.48, '#f8d060'], [0.75, '#fbd66a'], [1, '#ffe486']]);
+  paintGeometryByY(bodyGeo, 0.45, 2.21, [[0, '#e4a93f'], [0.2, '#f0bc4c'], [0.48, '#f8d060'], [0.75, '#fbd66a'], [1, '#ffe486']]);
   bodyGeo.computeVertexNormals();
   const pear = new THREE.Mesh(bodyGeo, mSkin);
   pear.scale.set(PEAR_X, 1, PEAR_Z);
   body.add(pear);
 
   // 奶油色大肚皮：按身体曲面贴合生成大椭圆贴片，覆盖胸腹正面
-  const bellyR = 28, bellyC = 32, bellyCY = 1.24, bellyB = 0.36, bellyMaxTh = 0.95;
+  const bellyR = 28, bellyC = 32, bellyCY = 1.22, bellyB = 0.38, bellyMaxTh = 0.98;
   {
     const pos = [], idx = [], uvs = [];
     for (let i = 0; i <= bellyR; i++) {
@@ -5901,24 +5901,24 @@ function buildGameAvatar() {
     body.add(new THREE.Mesh(bellyGeo, mBelly));
   }
 
-  /* 长腿 + 大脚蹼（从梨形身体下缘长出，脚踝起渐变成橄榄灰褐色，四趾大脚掌外八） */
+  /* 短粗腿 + 大脚蹼（从梨形身体下缘长出，脚踝起渐变成橄榄灰褐色，四趾大脚掌外八） */
   const makeLeg = sx => {
     const pivot = new THREE.Group();
-    pivot.position.set(sx * 0.255, 0.88, 0.015);
-    const legPts = [[0.105, 0.06], [0.17, 0.02], [0.184, -0.1], [0.174, -0.24], [0.156, -0.4], [0.135, -0.55], [0.115, -0.68], [0.098, -0.77], [0.09, -0.82]];
+    pivot.position.set(sx * 0.27, 0.70, 0.015);
+    const legPts = [[0.13, 0.05], [0.18, 0.01], [0.19, -0.08], [0.178, -0.18], [0.16, -0.28], [0.14, -0.37], [0.12, -0.46], [0.104, -0.54], [0.095, -0.58], [0.09, -0.60]];
     const legGeo = new THREE.LatheGeometry(legPts.map(p => new THREE.Vector2(p[0], p[1])), 24);
-    paintGeometryByY(legGeo, -0.82, 0.06, [[0, '#8a7b60'], [0.12, '#a68a58'], [0.27, '#d29f3d'], [0.55, '#efb946'], [0.82, '#f8d060'], [1, '#fbd86c']]);
+    paintGeometryByY(legGeo, -0.60, 0.05, [[0, '#8a7b60'], [0.12, '#a68a58'], [0.27, '#d29f3d'], [0.55, '#efb946'], [0.82, '#f8d060'], [1, '#fbd86c']]);
     legGeo.computeVertexNormals();
     const leg = new THREE.Mesh(legGeo, mSkin); pivot.add(leg);
     const foot = new THREE.Group();
-    foot.position.set(0, -0.80, 0.03); foot.rotation.y = sx * 0.5; // 脚掌外八
+    foot.position.set(0, -0.60, 0.03); foot.rotation.y = sx * 0.5; // 脚掌外八
     const sole = new THREE.Mesh(new THREE.SphereGeometry(1, 20, 14), mFoot);
-    sole.scale.set(0.142, 0.08, 0.34); sole.position.set(0, -0.005, 0.105); foot.add(sole);
+    sole.scale.set(0.155, 0.09, 0.36); sole.position.set(0, -0.005, 0.11); foot.add(sole);
     const heel = new THREE.Mesh(new THREE.SphereGeometry(1, 14, 10), mFoot);
-    heel.scale.set(0.11, 0.078, 0.165); heel.position.set(0, -0.006, -0.085); foot.add(heel);
+    heel.scale.set(0.118, 0.085, 0.175); heel.position.set(0, -0.006, -0.09); foot.add(heel);
     for (let k = -1.5; k <= 1.5; k += 1) {
       const toe = new THREE.Mesh(new THREE.SphereGeometry(1, 12, 9), mToe);
-      toe.scale.set(0.052, 0.058, 0.088); toe.position.set(k * 0.056, -0.012, 0.385 - Math.abs(k) * 0.022); foot.add(toe);
+      toe.scale.set(0.056, 0.062, 0.094); toe.position.set(k * 0.06, -0.012, 0.405 - Math.abs(k) * 0.024); foot.add(toe);
     }
     pivot.add(foot);
     body.add(pivot);
@@ -5926,27 +5926,27 @@ function buildGameAvatar() {
   };
   const legL = makeLeg(-1), legR = makeLeg(1);
 
-  /* 长而厚实的手臂：从溜肩自然下垂，手腕以下渐变成深橄榄棕手掌与三指；右臂向前托住火箭筒 */
+  /* 短而厚实的手臂：从溜肩自然下垂，手腕以下渐变成深橄榄棕手掌与三指；右臂前抬托住火箭筒 */
   const makeArm = sx => {
     const pivot = new THREE.Group();
-    pivot.position.set(sx * 0.50, 1.53, 0.02);
-    const armPts = [[0.0, 0.115], [0.075, 0.095], [0.125, 0.065], [0.157, 0.02], [0.166, -0.12], [0.16, -0.28], [0.148, -0.44], [0.134, -0.58], [0.12, -0.72], [0.107, -0.82], [0.092, -0.87]];
+    pivot.position.set(sx * 0.52, 1.50, 0.02);
+    const armPts = [[0.0, 0.125], [0.09, 0.105], [0.145, 0.07], [0.176, 0.02], [0.182, -0.08], [0.168, -0.18], [0.15, -0.28], [0.132, -0.37], [0.116, -0.44], [0.102, -0.49], [0.09, -0.52]];
     const armGeo = new THREE.LatheGeometry(armPts.map(p => new THREE.Vector2(p[0], p[1])), 24);
-    paintGeometryByY(armGeo, -0.87, 0.115, [[0, '#c18d36'], [0.18, '#e2ab40'], [0.45, '#f4c34e'], [0.75, '#fbd568'], [1, '#ffe07a']]);
+    paintGeometryByY(armGeo, -0.52, 0.125, [[0, '#c18d36'], [0.18, '#e2ab40'], [0.45, '#f4c34e'], [0.75, '#fbd568'], [1, '#ffe07a']]);
     armGeo.computeVertexNormals();
     const arm = new THREE.Mesh(armGeo, mSkin); pivot.add(arm);
-    const hand = new THREE.Group(); hand.position.set(0, -0.88, 0.025);
+    const hand = new THREE.Group(); hand.position.set(0, -0.51, 0.025);
     const palm = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 12), mHand);
-    palm.scale.set(0.115, 0.15, 0.105); palm.position.y = -0.045; hand.add(palm);
+    palm.scale.set(0.135, 0.15, 0.12); palm.position.y = -0.04; hand.add(palm);
     for (let k = -1; k <= 1; k++) {
-      const finger = new THREE.Mesh(new THREE.CapsuleGeometry(0.038, 0.065, 4, 8), mFinger);
-      finger.position.set(k * 0.061, -0.165 + Math.abs(k) * 0.012, 0.02); finger.rotation.z = k * 0.14; finger.rotation.x = 0.16; hand.add(finger);
+      const finger = new THREE.Mesh(new THREE.CapsuleGeometry(0.042, 0.065, 4, 8), mFinger);
+      finger.position.set(k * 0.064, -0.135 + Math.abs(k) * 0.01, 0.02); finger.rotation.z = k * 0.14; finger.rotation.x = 0.16; hand.add(finger);
     }
-    const thumb = new THREE.Mesh(new THREE.CapsuleGeometry(0.034, 0.055, 4, 8), mFinger);
-    thumb.position.set(-sx * 0.11, -0.06, 0.035); thumb.rotation.z = sx * 0.78; hand.add(thumb);
+    const thumb = new THREE.Mesh(new THREE.CapsuleGeometry(0.038, 0.055, 4, 8), mFinger);
+    thumb.position.set(-sx * 0.125, -0.045, 0.035); thumb.rotation.z = sx * 0.78; hand.add(thumb);
     pivot.add(hand);
     // 左臂自然下垂略外撑；右臂前抬，托在火箭筒下方
-    pivot.rotation.set(sx < 0 ? -0.04 : -0.40, 0, sx * 0.20);
+    pivot.rotation.set(sx < 0 ? -0.05 : -0.42, 0, sx * 0.26);
     body.add(pivot);
     return pivot;
   };
@@ -5954,7 +5954,7 @@ function buildGameAvatar() {
 
   /* 火箭筒：斜挎在右侧身，随视线抬头/低头俯仰，不再横挡在脸前 */
   const launcher = buildNaiwaLauncher();
-  const launcherBase = new THREE.Vector3(0.73, 1.50, 0.12);
+  const launcherBase = new THREE.Vector3(0.76, 1.42, 0.12);
   launcher.position.copy(launcherBase);
   launcher.rotation.set(-0.06, 0.07, 0.035);
   body.add(launcher);
@@ -6522,7 +6522,7 @@ function getGameLaunchOrigin(out, yaw) {
   const tilt = 0.06 + pa * 0.5 + 0.16 * clamp(game.recoil, 0, 1);
   const fwd = 0.12 + Math.cos(tilt) * 1.44;
   const lift = Math.sin(tilt) * 1.44;
-  out.set(p.x + 0.52 * c + fwd * s, p.y + 1.50 + lift, p.z - 0.52 * s + fwd * c);
+  out.set(p.x + 0.54 * c + fwd * s, p.y + 1.42 + lift, p.z - 0.54 * s + fwd * c);
   return out;
 }
 

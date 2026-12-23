@@ -1,0 +1,280 @@
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://fastly.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://fastly.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="app">
+  <canvas id="scene" aria-label="山东农业工程学院三维校园模型"></canvas>
+  <div id="vignette" aria-hidden="true"></div>
+  <div id="pins" aria-label="建筑标注"></div>
+
+  <header id="topbar">
+    <div class="brand">
+      <div class="brand-seal" aria-hidden="true">
+        <svg viewBox="0 0 64 64" fill="none">
+          <circle cx="32" cy="32" r="30" stroke="currentColor" stroke-width="2.2"/>
+          <path d="M32 47c-8-1.5-13-6-14-14 8 .8 13 5 14 14Z" fill="currentColor" opacity=".9"/>
+          <path d="M32 47c8-1.5 13-6 14-14-8 .8-13 5-14 14Z" fill="currentColor" opacity=".55"/>
+          <path d="M32 46V25" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+          <path d="M32 26l-7-8M32 26l7-8M21 11h22" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+          <circle cx="32" cy="20" r="4.2" stroke="currentColor" stroke-width="2"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <h1>山东农业工程学院</h1>
+        <p>数字孪生校园 <span>·</span> 3D CAMPUS</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button id="menuBtn" class="btn icon-btn mobile-only" type="button" aria-label="打开校园导览">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h10"/></svg>
+      </button>
+      <button id="playBtn" class="btn btn-play" type="button" aria-label="开始 3D 校园小游戏">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 8h10a4 4 0 0 1 3.9 4.9l-.7 3.2a2.2 2.2 0 0 1-3.8 1l-1.5-1.6H8.1l-1.5 1.6a2.2 2.2 0 0 1-3.8-1l-.7-3.2A4 4 0 0 1 7 8Z"/><path d="M8 11v2.4M6.8 12.2h2.4"/><circle cx="15.4" cy="11.5" r=".8" fill="currentColor" stroke="none"/><circle cx="17.5" cy="13.3" r=".8" fill="currentColor" stroke="none"/></svg>
+        <span class="lbl">开始游戏</span>
+      </button>
+      <div class="seg" id="dayCtrl" role="group" aria-label="时间氛围">
+        <button type="button" data-mode="day" class="active">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M18.7 5.3l-1.4 1.4M6.7 17.3l-1.4 1.4"/></svg>
+          <span>昼</span>
+        </button>
+        <button type="button" data-mode="dusk">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 17h16M7 17a5 5 0 0 1 10 0M12 5v3M5.2 11.2l1.7 1.7M18.8 11.2l-1.7 1.7M2.5 20.5h19"/></svg>
+          <span>暮</span>
+        </button>
+        <button type="button" data-mode="night">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19.5 14.2A7.8 7.8 0 0 1 9.8 4.5a8 8 0 1 0 9.7 9.7Z"/><path d="M17.5 4.2v3M16 5.7h3"/></svg>
+          <span>夜</span>
+        </button>
+      </div>
+      <button id="tourBtn" class="btn" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M8 5.5v13l10.5-6.5L8 5.5Z"/></svg>
+        <span class="lbl">自动巡游</span>
+      </button>
+      <button id="exportBtn" class="btn" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5v11M7.5 10.5 12 15l4.5-4.5M4.5 19.5h15"/></svg>
+        <span class="lbl">导出 GLB</span>
+      </button>
+      <button id="aboutBtn" class="btn icon-btn" type="button" aria-label="关于模型">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5M12 7.6v.4"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <aside id="sidebar" aria-label="校园导览">
+    <div class="campus-tabs" id="campusTabs">
+      <button type="button" data-campus="zibo" class="active"><span>淄博校区</span><small>ZIBO</small></button>
+      <button type="button" data-campus="jinan"><span>济南校区</span><small>JINAN</small></button>
+    </div>
+    <div class="side-head">
+      <div>
+        <span class="eyebrow">CAMPUS GUIDE</span>
+        <h2>校园导览</h2>
+      </div>
+      <button id="sidebarClose" class="icon-close mobile-only" type="button" aria-label="关闭导览">×</button>
+    </div>
+    <label class="search-wrap">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6"/><path d="m15.2 15.2 4.2 4.2"/></svg>
+      <input id="searchInput" type="search" placeholder="搜索建筑、景观或关键词" autocomplete="off">
+    </label>
+    <div id="landmarkList" class="landmark-list"></div>
+    <div class="side-foot" id="sideFoot"></div>
+  </aside>
+
+  <aside id="detailPanel" aria-live="polite">
+    <button id="detailClose" class="detail-close" type="button" aria-label="关闭详情">×</button>
+    <div id="detailCover" class="detail-cover"></div>
+    <div class="detail-body">
+      <div class="detail-meta"><span id="detailCat" class="d-cat"></span><span id="detailEn" class="d-en"></span></div>
+      <h2 id="detailTitle" class="d-title"></h2>
+      <p id="detailDesc" class="d-desc"></p>
+      <div id="detailFacts" class="facts"></div>
+      <div class="detail-actions">
+        <button id="detailFly" class="btn btn-green" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20V5M6.5 10.5 12 5l5.5 5.5"/></svg>
+          飞到最佳视角
+        </button>
+        <span class="detail-note">模型为公开资料艺术化还原 · 非测绘精度</span>
+      </div>
+    </div>
+  </aside>
+
+  <nav id="bottomDock" aria-label="快捷视角"></nav>
+
+  <div id="tourHud" class="hidden" aria-live="polite">
+    <div class="tour-top"><span class="tour-kicker">AUTO TOUR</span><span id="tourStep">01 / 08</span></div>
+    <div class="tour-main"><strong id="tourTitle"></strong><span id="tourSub"></span></div>
+    <div class="tour-bottom">
+      <div id="tourDots" class="tour-dots"></div>
+      <button id="tourStop" type="button">结束巡游</button>
+    </div>
+  </div>
+
+  <div id="hint">
+    <span>左键旋转</span><i></i><span>右键平移</span><i></i><span>滚轮缩放</span><i></i><span>点击建筑查看详情</span>
+  </div>
+
+  <div id="compass" aria-hidden="true">
+    <div id="compassArrow">
+      <span>N</span>
+      <svg viewBox="0 0 24 24" fill="none"><path d="M12 3 17 19l-5-3-5 3L12 3Z" fill="currentColor"/></svg>
+    </div>
+    <small>北</small>
+  </div>
+
+  <div id="gameHud" class="hidden">
+    <div id="gameHurtFx" class="game-hurt-fx" aria-hidden="true"></div>
+    <div class="game-top">
+      <div class="game-brand">
+        <span class="game-seal" aria-hidden="true">
+          <svg viewBox="0 0 64 64" fill="none">
+            <circle cx="32" cy="32" r="30" stroke="currentColor" stroke-width="2.4"/>
+            <path d="M32 47c-8-1.5-13-6-14-14 8 .8 13 5 14 14Z" fill="currentColor"/>
+            <path d="M32 47c8-1.5 13-6 14-14-8 .8-13 5-14 14Z" fill="currentColor" opacity=".55"/>
+            <path d="M32 46V25M32 26l-7-8M32 26l7-8M21 11h22" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
+            <circle cx="32" cy="20" r="4.2" stroke="currentColor" stroke-width="2.2"/>
+          </svg>
+        </span>
+        <div class="game-brand-text">
+          <span class="game-kicker">CAMPUS DEMOLITION · 校园爆破</span>
+          <strong>奶娃 · 校园大作战</strong>
+        </div>
+      </div>
+      <div class="game-stats">
+        <div class="gstat">
+          <span>局部坍塌</span>
+          <b id="gameSections">0</b>
+        </div>
+        <i class="gdiv"></i>
+        <div class="gstat">
+          <span>整栋拆毁</span>
+          <b id="gameDestroyed">0</b>
+        </div>
+        <i class="gdiv gdiv-time"></i>
+        <div class="gstat gstat-time">
+          <span>用时</span>
+          <b id="gameTimer">00:00</b>
+        </div>
+      </div>
+      <div class="game-top-actions">
+        <button id="gameSound" class="gbtn" type="button">音效 开</button>
+        <button id="gameReset" class="gbtn" type="button">重开</button>
+        <button id="gameExit" class="gbtn gbtn-exit" type="button">退出游戏</button>
+      </div>
+    </div>
+    <div id="gameCompass" class="game-compass" aria-hidden="true"><canvas id="gameCompassCv" width="720" height="56"></canvas></div>
+    <div id="gameQuest" class="game-quest"><span class="gq-ico">◆</span><span id="gameQuestText">自由爆破模式 · 建筑受击部位会真实局部坍塌</span></div>
+    <div id="gameNotice" class="game-notice hidden" aria-live="polite"><strong id="gnTitle"></strong><span id="gnSub"></span></div>
+    <div id="gameFeed" class="game-feed" aria-live="polite"></div>
+    <div id="gameCrosshair" class="game-crosshair" aria-hidden="true"><i></i><i></i><i></i><i></i><b></b></div>
+    <div id="gameHitMark" class="game-hitmark" aria-hidden="true"></div>
+    <div id="gameLockTip" class="game-locktip">点击画面锁定鼠标 · 自由 360° 环视 / 抬头低头</div>
+    <div id="gameAim" class="game-aim"><span class="ga-dot"></span><span id="gameAimText">RPG-7 瞄准中 · 左键 / F 发射</span><span class="ga-key"><kbd>F</kbd> 发射</span></div>
+    <div id="gameVitals" class="game-vitals solo">
+      <div class="gv-weapon">
+        <div class="gv-wname">RPG-7 <small>火箭筒 · 单发局部坍塌</small></div>
+        <div class="gv-ammo"><b id="gameAmmo">12</b><span>/ 24</span></div>
+      </div>
+    </div>
+    <div class="game-map-wrap">
+      <canvas id="gameMap" width="360" height="272" aria-label="校园小地图"></canvas>
+      <span class="game-map-n" aria-hidden="true">N</span>
+    </div>
+    <div id="gameHint" class="game-hint">
+      <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> 移动</span><i></i>
+      <span><kbd>Shift</kbd> 冲刺</span><i></i>
+      <span><kbd>空格</kbd> 跳跃</span><i></i>
+      <span><kbd>左键</kbd> / <kbd>F</kbd> 发射</span><i></i>
+      <span><kbd>右键</kbd> 开镜</span><i></i>
+      <span>金色徽章补给火箭弹</span>
+    </div>
+    <div id="gameTouch">
+      <div id="joyBase" aria-label="移动摇杆"><div id="joyKnob"></div></div>
+      <button id="btnFire" type="button" aria-label="发射火箭弹">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4.5c2.6-.9 5-.5 5-.5s.4 2.4-.5 5l-5.3 5.3-3.7-3.7 4.5-6.1Z"/><path d="M10.6 10.6 5 11l-1.5 2.8 4.2-.4M13.4 13.4 13 19l-2.8 1.5.4-4.2"/><circle cx="15.6" cy="8.4" r="1.1"/></svg>
+        <span>开火</span>
+      </button>
+      <div class="game-touch-btns">
+        <button id="btnSprint" type="button">冲刺</button>
+        <button id="btnJump" type="button">跳跃</button>
+      </div>
+    </div>
+    </div>
+
+  <div id="toast" role="status"></div>
+
+  <div id="aboutModal" class="modal" aria-hidden="true">
+    <div class="modal-backdrop" data-close="modal"></div>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="aboutTitle">
+      <button class="modal-close" type="button" data-close="modal" aria-label="关闭">×</button>
+      <span class="eyebrow">ABOUT THE MODEL</span>
+      <h2 id="aboutTitle">一座从公开资料里“长出来”的校园</h2>
+      <p class="modal-lead">模型以山东农业工程学院淄博校区为核心，精细还原“一核、两轴、多组团”的校园格局；同时收录济南校区的示意模型，一屏浏览“一校两区”。</p>
+      <div class="about-grid">
+        <div>
+          <h3>模型里有什么</h3>
+          <ul>
+            <li><b>淄博校区：</b>图书馆、公共教学组团、理工/文法院系楼、工程训练中心、体育馆、两大餐厅、1—10号公寓、四座校门，以及颐静湖、励耕山·行知亭、流苏大道、大学生活动中心、运动场和北门外的鲁泰大道街景等。</li>
+            <li><b>济南校区：</b>按官方手绘示意图搭建的教学楼、行政办公楼、职工住宅、学生公寓、餐厅、运动场与“怡园”等示意体量。</li>
+            <li><b>可交互：</b>建筑点选与图文讲解、自动巡游、最佳视角、昼夜氛围，以及一键导出当前校区的 <code>.glb</code> 模型。</li>
+            <li><b>3D 爆破小游戏「奶娃 · 校园大作战」：</b>点击“开始游戏”后，奶娃直接站在北门外的鲁泰大道人行道，穿过斑马线与校门进入淄博校区；没有跳伞、没有敌人也没有毒圈，是纯自由爆破沙盒。游戏采用越肩 FPS 视角：WASD 移动、Shift 冲刺、空格跳跃，鼠标（点击画面锁定，或直接拖动）可 360° 环视并自由抬头、低头；奶娃肩扛 RPG-7，左键或 F 发射（右键开镜）。火箭弹带抛物线、后坐力与爆炸冲击波，命中建筑时<b>被击中的那一段外墙与楼板会当场局部坍塌</b>：外墙与屋顶被真实切开，露出楼板断面、内墙、外露钢筋，碎楼板与墙板逐层坠落、扬起尘土并在楼前堆成废墟，建筑其余部分仍然站立；同一立面再次命中会向两侧扩散坍塌区，累计多发、结构耗尽后整栋建筑才会失稳倒塌。重开或退出游戏后建筑恢复原样。支持手机虚拟摇杆与拖动转视角。</li>
+          </ul>
+        </div>
+        <div>
+          <h3>如何阅读这座模型</h3>
+          <ul>
+            <li>建筑位置与相对关系依据学校官方平面图、手绘鸟瞰图和航拍照片整理；建筑层数、高度、立面与景观细节为艺术化概括。</li>
+            <li>模型用于校园认知、展示与创作参考，<b>不是测绘成果</b>，不可用于工程测量、导航或施工定位。</li>
+            <li>“流苏花开”为四季常设的写意表达，不表示实时花期；夜景灯光为氛围化演绎。</li>
+          </ul>
+        </div>
+      </div>
+      <h3>公开资料来源</h3>
+      <div class="sources">
+        <a href="https://www.sdaeu.edu.cn/xxgk/xxjj.htm" target="_blank" rel="noopener">山东农业工程学院官网《学校简介》</a>
+        <a href="https://m.thepaper.cn/newsDetail_forward_34023222" target="_blank" rel="noopener">官方澎湃号《在流苏花开的地方，遇见山农工淄博校区》</a>
+        <a href="https://m.thepaper.cn/newsDetail_forward_34017715" target="_blank" rel="noopener">官方澎湃号《山农工校区攻略新鲜出炉！》</a>
+        <a href="https://news.znztv.com/bk/131094839.html" target="_blank" rel="noopener">清华大学建筑设计研究院：淄博大学城一期图书馆、会堂及学生活动中心</a>
+        <a href="https://www.sdaeu.edu.cn/zsxx/info/1013/3004.htm" target="_blank" rel="noopener">山东农业工程学院 2026 年普通高等教育招生章程</a>
+      </div>
+      <p class="modal-foot">参考图版权归原作者及山东农业工程学院融媒体中心等所有，此处仅用于校园文化展示与说明。</p>
+    </div>
+  </div>
+
+  <div id="loader">
+    <div class="loader-inner">
+      <div class="loader-seal" aria-hidden="true">
+        <svg viewBox="0 0 64 64" fill="none">
+          <circle cx="32" cy="32" r="30" stroke="currentColor" stroke-width="1.6"/>
+          <path d="M32 47c-8-1.5-13-6-14-14 8 .8 13 5 14 14Z" fill="currentColor" opacity=".9"/>
+          <path d="M32 47c8-1.5 13-6 14-14-8 .8-13 5-14 14Z" fill="currentColor" opacity=".55"/>
+          <path d="M32 46V25" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          <path d="M32 26l-7-8M32 26l7-8M21 11h22" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          <circle cx="32" cy="20" r="4.2" stroke="currentColor" stroke-width="1.8"/>
+        </svg>
+      </div>
+      <span class="loader-eyebrow">SHANDONG AGRICULTURE AND ENGINEERING UNIVERSITY</span>
+      <h1>山东农业工程学院</h1>
+      <p>数字孪生校园 <span>·</span> 3D CAMPUS</p>
+      <div class="loader-bar"><i></i></div>
+      <small id="loaderMsg">读取公开图文资料 · 生成建筑与山水</small>
+    </div>
+  </div>
+</div>
+
+<script>
+  // 资源加载过慢时给出温和提示，避免加载幕长时间没有反馈。
+  window.setTimeout(function () {
+    var m = document.getElementById('loaderMsg');
+    if (m && !window.__campusReady) m.textContent = '正在加载三维引擎与字体，请稍候…';
+  }, 7000);
+  window.setTimeout(function () {
+    var m = document.getElementById('loaderMsg');
+    if (m && !window.__campusReady) m.textContent = '资源仍在加载，请检查网络后刷新页面';
+  }, 18000);
+</script>

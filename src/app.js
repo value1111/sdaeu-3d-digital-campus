@@ -70,7 +70,7 @@ renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.04;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-const MAX_ANISO = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+const MAX_ANISO = Math.min(16, renderer.capabilities.getMaxAnisotropy());
 
 const scene = new THREE.Scene();
 scene.fog = new THREE.Fog(0xd8e7f0, 620, 2150);
@@ -1856,7 +1856,7 @@ function drawCourt(ctx, cx, cz, w, d, rot, color, type = 'basket') {
 }
 
 function drawZiboGround(group) {
-  const W = 2048, H = 1568, S = 1.6;
+  const W = 4096, H = 3136, S = 3.2;
   const c = document.createElement('canvas'); c.width = W; c.height = H;
   const ctx = c.getContext('2d');
   ctx.setTransform(S, 0, 0, S, 640 * S, 490 * S);
@@ -1883,7 +1883,7 @@ function drawZiboGround(group) {
   // 校园红线内绿地
   ctx.save();
   ctx.shadowColor = 'rgba(24,50,26,.35)'; ctx.shadowBlur = 28; ctx.shadowOffsetY = 6;
-  drawGroundPolygon(ctx, ZIBO_BOUNDARY, '#b4d394', null);
+  drawGroundPolygon(ctx, ZIBO_BOUNDARY, '#9fc57f', null);
   ctx.restore();
   drawGroundPolygon(ctx, ZIBO_BOUNDARY, null, '#5d7f55', 3.4);
   ctx.save();
@@ -2080,19 +2080,518 @@ function drawZiboGround(group) {
   ctx.strokeRect(ext.x + 3, ext.z + 3, ext.w - 6, ext.h - 6);
 
   const tex = canvasTexture(c, true);
+  tex.anisotropy = MAX_ANISO;
   const geo = new THREE.PlaneGeometry(1280, 980);
   const mat = new THREE.MeshStandardMaterial({ map: tex, roughness: 1, metalness: 0 });
+  applyGroundDetailShader(mat, makeGroundDetailTexture());
   const mesh = new THREE.Mesh(geo, mat);
   mesh.rotation.x = -Math.PI / 2;
   mesh.position.set(0, 0, 0);
   mesh.receiveShadow = true;
   group.add(mesh);
 
-  // 远处大地
-  const horizon = new THREE.Mesh(new THREE.PlaneGeometry(5200, 5200), new THREE.MeshStandardMaterial({ color: 0x7d9a65, roughness: 1 }));
+  // 远处大地（共用高清草地纹理，消除大面积纯色）
+  const hGeo = new THREE.PlaneGeometry(5200, 5200);
+  const hUv = hGeo.attributes.uv;
+  for (let i = 0; i < hUv.count; i++) hUv.setXY(i, hUv.getX(i) * 460, hUv.getY(i) * 460);
+  const horizon = new THREE.Mesh(hGeo, new THREE.MeshStandardMaterial({ map: getZiboGroundTiles().grass, color: '#e2e8d4', roughness: 1 }));
   horizon.rotation.x = -Math.PI / 2;
   horizon.position.set(0, -0.55, 0);
   group.add(horizon);
+
+  // 高清铺装、路网、草坪与运动场地
+  buildZiboGroundDetail(group);
+}
+
+/* ==========================================================================
+   02A-2 · 地面高清细节：可平铺草地 / 铺装 / 沥青 + 实体路网与场地
+   ========================================================================== */
+
+function applyGroundDetailShader(mat, detailTex) {
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uGroundDetail = { value: detailTex };
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vGroundWPos;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvGroundWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vGroundWPos;\nuniform sampler2D uGroundDetail;')
+      .replace('#include <map_fragment>', `#include <map_fragment>
+        float gdFine = texture2D(uGroundDetail, vGroundWPos.xz / 6.0).r;
+        float gdMicro = texture2D(uGroundDetail, vGroundWPos.xz / 1.65 + vec2(0.13, 0.71)).g;
+        float gdMacro = texture2D(uGroundDetail, vGroundWPos.xz / 26.0 + vec2(0.37, 0.61)).b;
+        float gMix = gdFine * 0.46 + gdMicro * 0.34 + gdMacro * 0.20;
+        float gDetail = 0.72 + gMix * 0.56;
+        float gGreen = smoothstep(0.015, 0.095, diffuseColor.g - diffuseColor.r);
+        vec3 gTint = mix(vec3(1.0), vec3(1.0 + (gdFine - 0.5) * 0.18, 1.0 + (gdFine - 0.5) * 0.05, 1.0 - (gdFine - 0.5) * 0.14), gGreen);
+        diffuseColor.rgb *= mix(vec3(1.0), vec3(gDetail) * gTint, mix(0.3, 1.0, gGreen));
+      `);
+  };
+  mat.customProgramCacheKey = () => 'zibo-ground-detail-v2';
+}
+
+function makeGroundDetailTexture() {
+  const N = 512;
+  const c = document.createElement('canvas'); c.width = c.height = N;
+  const x = c.getContext('2d');
+  const img = x.createImageData(N, N);
+  const data = img.data;
+  const lat = (ix, iy, per, seed) => {
+    const px = ((ix % per) + per) % per, py = ((iy % per) + per) % per;
+    let n = Math.imul(px + 1, 374761393) ^ Math.imul(py + 1, 668265263) ^ Math.imul(seed + 31, 1274126177);
+    n = Math.imul(n ^ (n >>> 13), 1274126177);
+    return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
+  };
+  const vn = (u, v, per, seed) => {
+    const gx = u * per, gy = v * per;
+    const x0 = Math.floor(gx), y0 = Math.floor(gy);
+    const fx = gx - x0, fy = gy - y0;
+    const sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
+    const a = lat(x0, y0, per, seed), b = lat(x0 + 1, y0, per, seed);
+    const c2 = lat(x0, y0 + 1, per, seed), d2 = lat(x0 + 1, y0 + 1, per, seed);
+    return a + (b - a) * sx + (c2 - a) * sy + (a - b - c2 + d2) * sx * sy;
+  };
+  for (let py = 0; py < N; py++) {
+    const v = py / N;
+    for (let px = 0; px < N; px++) {
+      const u = px / N;
+      const n1 = vn(u, v, 10, 1), n2 = vn(u, v, 28, 2), n3 = vn(u, v, 64, 3), n4 = vn(u, v, 160, 4);
+      const fine = lat(px, py, N, 9) - 0.5;
+      let val = 0.5 + (n1 - 0.5) * 0.36 + (n2 - 0.5) * 0.28 + (n3 - 0.5) * 0.22 + (n4 - 0.5) * 0.16 + fine * 0.12;
+      val = clamp(0.5 + (val - 0.5) * 3.6, 0.03, 0.97);
+      const warm = (vn(u, v, 18, 11) - 0.5) * 0.06;
+      const i = (py * N + px) * 4;
+      data[i] = clamp(val + warm, 0, 1) * 255;
+      data[i + 1] = clamp(val, 0, 1) * 255;
+      data[i + 2] = clamp(val - warm * 0.8, 0, 1) * 255;
+      data[i + 3] = 255;
+    }
+  }
+  x.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.NoColorSpace;
+  t.anisotropy = MAX_ANISO;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.magFilter = THREE.LinearFilter;
+  return t;
+}
+
+function makeZiboGrassTileTexture() {
+  const N = 512;
+  const c = document.createElement('canvas'); c.width = c.height = N;
+  const x = c.getContext('2d');
+  const rnd = seeded(73019);
+  x.fillStyle = '#87ad66'; x.fillRect(0, 0, N, N);
+  // 大尺度色斑（四方连续）
+  const blots = [[166, 196, 118], [62, 108, 50], [148, 182, 98], [201, 214, 142], [74, 122, 60]];
+  for (let i = 0; i < 74; i++) {
+    const bx = rnd() * N, by = rnd() * N, br = 24 + rnd() * 58;
+    const col = blots[(rnd() * blots.length) | 0];
+    const g = x.createRadialGradient(bx, by, 0, bx, by, br);
+    g.addColorStop(0, `rgba(${col[0]},${col[1]},${col[2]},${0.05 + rnd() * 0.065})`);
+    g.addColorStop(1, `rgba(${col[0]},${col[1]},${col[2]},0)`);
+    for (const ox of [-N, 0, N]) for (const oy of [-N, 0, N]) {
+      if (bx + ox + br < 0 || bx + ox - br > N || by + oy + br < 0 || by + oy - br > N) continue;
+      x.fillStyle = g; x.beginPath(); x.arc(bx + ox, by + oy, br, 0, TAU); x.fill();
+    }
+  }
+  // 草叶细纹
+  const blades = ['#759b58', '#9ec77c', '#acd189', '#6b9151', '#b9d797', '#83a963', '#92ba70'];
+  x.lineCap = 'round';
+  for (let i = 0; i < 3000; i++) {
+    const bx = rnd() * N, by = rnd() * N, len = 2.5 + rnd() * 6.5;
+    const ang = -Math.PI / 2 + (rnd() - 0.5) * 1.45;
+    x.strokeStyle = blades[(rnd() * blades.length) | 0];
+    x.globalAlpha = 0.14 + rnd() * 0.3;
+    x.lineWidth = 0.7 + rnd() * 1.6;
+    const dx = Math.cos(ang) * len, dy = Math.sin(ang) * len;
+    const put = (ox, oy) => { x.beginPath(); x.moveTo(bx + ox, by + oy); x.lineTo(bx + ox + dx, by + oy + dy); x.stroke(); };
+    put(0, 0);
+    if (bx < 16) put(N, 0); else if (bx > N - 16) put(-N, 0);
+    if (by < 16) put(0, N); else if (by > N - 16) put(0, -N);
+    if (bx < 16 && by < 16) put(N, N); else if (bx < 16 && by > N - 16) put(N, -N);
+    else if (bx > N - 16 && by < 16) put(-N, N); else if (bx > N - 16 && by > N - 16) put(-N, -N);
+  }
+  x.globalAlpha = 1;
+  // 细碎亮点 / 枯草点
+  for (let i = 0; i < 1600; i++) {
+    const bright = rnd() < 0.62;
+    x.fillStyle = bright ? 'rgba(206,224,158,.55)' : 'rgba(66,94,48,.5)';
+    x.globalAlpha = 0.1 + rnd() * 0.16;
+    x.fillRect(rnd() * N, rnd() * N, 1 + rnd() * 1.4, 1 + rnd() * 1.4);
+  }
+  x.globalAlpha = 1;
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = MAX_ANISO;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.magFilter = THREE.LinearFilter;
+  return t;
+}
+
+function makeZiboPavingTileTexture() {
+  const N = 512, cells = 4, cs = N / cells;
+  const c = document.createElement('canvas'); c.width = c.height = N;
+  const x = c.getContext('2d');
+  const rnd = seeded(88423);
+  x.fillStyle = '#ded8c9'; x.fillRect(0, 0, N, N);
+  for (let r = 0; r < cells; r++) {
+    for (let k = 0; k < cells; k++) {
+      const tone = Math.round((rnd() - 0.5) * 15);
+      x.fillStyle = `rgb(${222 + tone}, ${216 + tone}, ${202 + Math.round(tone * 0.88)})`;
+      x.fillRect(k * cs + 1.2, r * cs + 1.2, cs - 2.4, cs - 2.4);
+      // 石板内部轻微水磨石颗粒
+      for (let s = 0; s < 34; s++) {
+        const sx = k * cs + 4 + rnd() * (cs - 8), sy = r * cs + 4 + rnd() * (cs - 8);
+        x.fillStyle = rnd() < 0.5 ? 'rgba(98,94,84,.12)' : 'rgba(255,253,247,.2)';
+        x.fillRect(sx, sy, 1 + rnd() * 1.6, 1 + rnd() * 1.4);
+      }
+    }
+  }
+  // 板缝 + 高光倒角
+  x.strokeStyle = 'rgba(92, 88, 78, 0.34)'; x.lineWidth = 2.4;
+  for (let k = 0; k <= cells; k++) {
+    const p = k * cs;
+    x.beginPath(); x.moveTo(p, 0); x.lineTo(p, N); x.stroke();
+    x.beginPath(); x.moveTo(0, p); x.lineTo(N, p); x.stroke();
+  }
+  x.strokeStyle = 'rgba(255, 255, 250, 0.28)'; x.lineWidth = 1.1;
+  for (let k = 0; k <= cells; k++) {
+    const p = k * cs + 1.9;
+    x.beginPath(); x.moveTo(p, 0); x.lineTo(p, N); x.stroke();
+    x.beginPath(); x.moveTo(0, p); x.lineTo(N, p); x.stroke();
+  }
+  // 整体细砂
+  for (let i = 0; i < 1300; i++) {
+    x.fillStyle = rnd() < 0.5 ? 'rgba(90,86,76,.1)' : 'rgba(255,255,248,.14)';
+    x.fillRect(rnd() * N, rnd() * N, 1.2, 1.2);
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = MAX_ANISO;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.magFilter = THREE.LinearFilter;
+  return t;
+}
+
+function makeZiboAsphaltTileTexture() {
+  const N = 512;
+  const c = document.createElement('canvas'); c.width = c.height = N;
+  const x = c.getContext('2d');
+  const rnd = seeded(43117);
+  x.fillStyle = '#5d6366'; x.fillRect(0, 0, N, N);
+  // 大块深浅磨痕
+  for (let i = 0; i < 26; i++) {
+    const bx = rnd() * N, by = rnd() * N, br = 36 + rnd() * 90;
+    const light = rnd() > 0.5;
+    const g = x.createRadialGradient(bx, by, 0, bx, by, br);
+    g.addColorStop(0, light ? 'rgba(160,168,170,.07)' : 'rgba(18,22,24,.09)');
+    g.addColorStop(1, light ? 'rgba(160,168,170,0)' : 'rgba(18,22,24,0)');
+    x.fillStyle = g; x.beginPath(); x.arc(bx, by, br, 0, TAU); x.fill();
+  }
+  // 轮迹纵向淡痕
+  for (const xx of [76, 170, 322, 426]) {
+    const g = x.createLinearGradient(xx - 34, 0, xx + 34, 0);
+    g.addColorStop(0, 'rgba(24,28,30,0)'); g.addColorStop(0.5, 'rgba(24,28,30,.08)'); g.addColorStop(1, 'rgba(24,28,30,0)');
+    x.fillStyle = g; x.fillRect(xx - 34, 0, 68, N);
+  }
+  // 骨料颗粒
+  for (let i = 0; i < 5200; i++) {
+    const bx = rnd() * N, by = rnd() * N, s = 0.7 + rnd() * 1.7;
+    const v = 86 + Math.round(rnd() * 76);
+    x.fillStyle = `rgba(${v},${v + 4},${v + 5},${0.12 + rnd() * 0.16})`;
+    x.fillRect(bx, by, s, s);
+    if (bx < 2) x.fillRect(bx + N, by, s, s);
+    if (by < 2) x.fillRect(bx, by + N, s, s);
+  }
+  // 细小裂纹与砂砾
+  x.strokeStyle = 'rgba(28,32,34,.22)'; x.lineWidth = 0.8;
+  for (let i = 0; i < 4; i++) {
+    let px = 40 + rnd() * 420, py = rnd() * N;
+    x.beginPath(); x.moveTo(px, py);
+    for (let k = 0; k < 5; k++) { px += (rnd() - 0.5) * 26; py += 16 + rnd() * 24; x.lineTo(px, py); }
+    x.stroke();
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = MAX_ANISO;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.magFilter = THREE.LinearFilter;
+  return t;
+}
+
+function makeLawnStripeTexture() {
+  const c = document.createElement('canvas'); c.width = 128; c.height = 256;
+  const x = c.getContext('2d');
+  x.clearRect(0, 0, 128, 256);
+  x.fillStyle = 'rgba(255,255,255,0.085)'; x.fillRect(0, 0, 128, 128);
+  x.fillStyle = 'rgba(22,52,20,0.08)'; x.fillRect(0, 128, 128, 128);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = MAX_ANISO;
+  return t;
+}
+
+let _ziboTiles = null;
+function getZiboGroundTiles() {
+  if (_ziboTiles) return _ziboTiles;
+  _ziboTiles = {
+    grass: makeZiboGrassTileTexture(),
+    paving: makeZiboPavingTileTexture(),
+    asphalt: makeZiboAsphaltTileTexture(),
+    stripes: makeLawnStripeTexture()
+  };
+  return _ziboTiles;
+}
+
+function addGroundPlane(group, w, d, mat, x, z, y, tileX = 4, tileY = null, rotY = 0) {
+  const geo = new THREE.PlaneGeometry(w, d);
+  const ty = tileY == null ? tileX : tileY;
+  const uv = geo.attributes.uv;
+  for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * w / tileX, uv.getY(i) * d / ty);
+  geo.rotateX(-Math.PI / 2);
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.position.set(x, y, z);
+  mesh.rotation.y = rotY;
+  mesh.receiveShadow = true;
+  mesh.castShadow = false;
+  group.add(mesh);
+  return mesh;
+}
+
+function addGroundCircle(group, r, mat, x, z, y, tile = 4, seg = 64) {
+  const geo = new THREE.CircleGeometry(r, seg);
+  const uv = geo.attributes.uv;
+  for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * r * 2 / tile, uv.getY(i) * r * 2 / tile);
+  geo.rotateX(-Math.PI / 2);
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.position.set(x, y, z);
+  mesh.receiveShadow = true;
+  mesh.castShadow = false;
+  group.add(mesh);
+  return mesh;
+}
+
+// 按与总图一致的二次曲线采样折线（控制点与中点规则同 traceSmooth）
+function sampleSmoothPath(pts, closed = false, spacing = 2.3) {
+  const out = [];
+  const pushQuad = (x0, z0, cx, cz, x1, z1) => {
+    const len = Math.hypot(cx - x0, cz - z0) + Math.hypot(x1 - cx, z1 - cz);
+    const n = Math.max(2, Math.ceil(len / spacing));
+    for (let k = out.length ? 1 : 0; k <= n; k++) {
+      const t = k / n, mt = 1 - t;
+      out.push([mt * mt * x0 + 2 * mt * t * cx + t * t * x1, mt * mt * z0 + 2 * mt * t * cz + t * t * z1]);
+    }
+  };
+  const pushLine = (x0, z0, x1, z1) => {
+    const len = Math.hypot(x1 - x0, z1 - z0);
+    const n = Math.max(1, Math.ceil(len / spacing));
+    for (let k = out.length ? 1 : 0; k <= n; k++) {
+      const t = k / n;
+      out.push([x0 + (x1 - x0) * t, z0 + (z1 - z0) * t]);
+    }
+  };
+  const n = pts.length;
+  if (closed) {
+    const s0 = [(pts[n - 1][0] + pts[0][0]) / 2, (pts[n - 1][1] + pts[0][1]) / 2];
+    out.push(s0);
+    for (let i = 0; i < n; i++) {
+      const p = pts[i], q = pts[(i + 1) % n];
+      const s = out[out.length - 1];
+      pushQuad(s[0], s[1], p[0], p[1], (p[0] + q[0]) / 2, (p[1] + q[1]) / 2);
+    }
+  } else {
+    out.push([pts[0][0], pts[0][1]]);
+    for (let i = 1; i < n - 1; i++) {
+      const p = pts[i], q = pts[i + 1];
+      const s = out[out.length - 1];
+      pushQuad(s[0], s[1], p[0], p[1], (p[0] + q[0]) / 2, (p[1] + q[1]) / 2);
+    }
+    const s = out[out.length - 1], last = pts[n - 1];
+    pushLine(s[0], s[1], last[0], last[1]);
+  }
+  return out;
+}
+
+function makeRibbonGeometry(samples, width, y, tile) {
+  const pos = [], uv = [], norm = [], idx = [];
+  let dist = 0;
+  const hw = width / 2;
+  for (let i = 0; i < samples.length; i++) {
+    const p = samples[i];
+    const prev = samples[Math.max(0, i - 1)], next = samples[Math.min(samples.length - 1, i + 1)];
+    let tx = next[0] - prev[0], tz = next[1] - prev[1];
+    const l = Math.hypot(tx, tz) || 1; tx /= l; tz /= l;
+    const nx = -tz, nz = tx;
+    if (i > 0) dist += Math.hypot(p[0] - samples[i - 1][0], p[1] - samples[i - 1][1]);
+    pos.push(p[0] + nx * hw, y, p[1] + nz * hw, p[0] - nx * hw, y, p[1] - nz * hw);
+    norm.push(0, 1, 0, 0, 1, 0);
+    uv.push(0, dist / tile, width / tile, dist / tile);
+    if (i < samples.length - 1) {
+      const a = i * 2;
+      idx.push(a, a + 2, a + 1, a + 1, a + 2, a + 3);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  geo.setIndex(idx);
+  return geo;
+}
+
+function makeDashedLineGeometry(samples, dash, gap, width, y, phase = 2.2) {
+  const cum = [0];
+  for (let i = 1; i < samples.length; i++) cum.push(cum[i - 1] + Math.hypot(samples[i][0] - samples[i - 1][0], samples[i][1] - samples[i - 1][1]));
+  const total = cum[cum.length - 1];
+  if (total < dash + 2) return null;
+  const at = (s) => {
+    s = clamp(s, 0, total);
+    let i = 0;
+    while (i < cum.length - 2 && cum[i + 1] < s) i++;
+    const seg = cum[i + 1] - cum[i] || 1;
+    const t = clamp((s - cum[i]) / seg, 0, 1);
+    const p0 = samples[i], p1 = samples[i + 1];
+    let tx = p1[0] - p0[0], tz = p1[1] - p0[1];
+    const l = Math.hypot(tx, tz) || 1; tx /= l; tz /= l;
+    return { x: p0[0] + (p1[0] - p0[0]) * t, z: p0[1] + (p1[1] - p0[1]) * t, tx, tz };
+  };
+  const pos = [], norm = [], idx = [];
+  let v = 0;
+  const hw = width / 2;
+  for (let s = phase; s + dash < total - 1.5; s += dash + gap) {
+    const a = at(s), b = at(s + dash);
+    const anx = -a.tz, anz = a.tx, bnx = -b.tz, bnz = b.tx;
+    pos.push(
+      a.x + anx * hw, y, a.z + anz * hw, a.x - anx * hw, y, a.z - anz * hw,
+      b.x + bnx * hw, y, b.z + bnz * hw, b.x - bnx * hw, y, b.z - bnz * hw
+    );
+    for (let k = 0; k < 4; k++) norm.push(0, 1, 0);
+    idx.push(v, v + 2, v + 1, v + 1, v + 2, v + 3);
+    v += 4;
+  }
+  if (!v) return null;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
+  geo.setIndex(idx);
+  return geo;
+}
+
+function buildZiboGroundDetail(group) {
+  const tiles = getZiboGroundTiles();
+  const decal = { side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 };
+
+  /* ---------- 广场铺装：高清石材质感 ---------- */
+  const pavingMat = new THREE.MeshStandardMaterial({ map: tiles.paving, roughness: 0.9, metalness: 0, ...decal });
+  const pavingDark = new THREE.MeshStandardMaterial({ map: tiles.paving, color: '#e7e2d6', roughness: 0.9, metalness: 0, ...decal });
+  const plazas = [
+    [30, 40, 134, 114],     // 图书馆岛台
+    [118, 42, 48, 86],      // 至善广场
+    [324, 48, 104, 76],     // 明德广场
+    [30, -272, 58, 50],     // 北门内广场
+    [29, 286, 48, 52],      // 南门内广场
+    [-418, -202, 44, 52],   // 西北入口广场
+    [203, 38, 126, 72],     // 中央礼仪轴铺装
+    [30, -178, 44, 132],    // 北轴线步道
+    [-288, 48, 96, 92]      // 大学生活动中心前场
+  ];
+  for (const [px, pz, pw, pd] of plazas) addGroundPlane(group, pw, pd, pavingMat, px, pz, 0.016, 4);
+  // 活动中心圆形铺装
+  addGroundCircle(group, 46, pavingDark, -288, 48, 0.019, 4, 72);
+  // 明德广场中心同心圆纹样
+  const ringMat = new THREE.MeshStandardMaterial({ color: '#73796e', roughness: 0.9, transparent: true, opacity: 0.34, depthWrite: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 });
+  for (const [ri, ro] of [[20.55, 21.1], [12.6, 13.15]]) {
+    const rg = new THREE.RingGeometry(ri, ro, 72); rg.rotateX(-Math.PI / 2);
+    const rm = new THREE.Mesh(rg, ringMat); rm.position.set(322, 0.023, 48); rm.renderOrder = 1; group.add(rm);
+  }
+
+  /* ---------- 中央礼仪草坪与北轴草坪：带修剪条纹的高清草皮 ---------- */
+  const borderMat = new THREE.MeshStandardMaterial({ color: '#d6cfc0', roughness: 0.88, metalness: 0, ...decal });
+  const lawnMat = new THREE.MeshStandardMaterial({ map: tiles.grass, roughness: 0.96, metalness: 0, ...decal });
+  const stripeMat = new THREE.MeshStandardMaterial({ map: tiles.stripes, transparent: true, roughness: 0.96, metalness: 0, depthWrite: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3 });
+  const lawns = [
+    [160.5, 38, 32, 58], [202, 38, 34, 58], [243.5, 38, 32, 58],
+    [30, -219, 36, 34], [30, -175, 36, 34], [30, -133, 36, 34]
+  ];
+  for (const [lx, lz, lw, ld] of lawns) {
+    addGroundPlane(group, lw + 0.9, ld + 0.9, borderMat, lx, lz, 0.024, 2.5);
+    addGroundPlane(group, lw, ld, lawnMat, lx, lz, 0.029, 6.0);
+    const strip = addGroundPlane(group, lw, ld, stripeMat, lx, lz, 0.0315, 8, 11.0);
+    strip.renderOrder = 1;
+  }
+
+  /* ---------- 校园路网：实体沥青带 + 中心虚线 ---------- */
+  const roadMat = new THREE.MeshStandardMaterial({ map: tiles.asphalt, roughness: 0.96, metalness: 0, ...decal });
+  const paintMat = new THREE.MeshStandardMaterial({ color: '#e8e0cc', roughness: 0.84, metalness: 0, ...decal });
+  let ri = 0;
+  for (const rd of roads) {
+    if (rd.avenue) continue;
+    const samples = sampleSmoothPath(rd.pts, false, 2.2);
+    const y = 0.034 + ri * 0.0006;
+    const ribbon = new THREE.Mesh(makeRibbonGeometry(samples, rd.w + 0.18, y, 5.5), roadMat);
+    ribbon.receiveShadow = true; ribbon.castShadow = false; ribbon.frustumCulled = false;
+    group.add(ribbon);
+    if (rd.center) {
+      const dashGeo = makeDashedLineGeometry(samples, 4.2, 6.5, 0.17, y + 0.004);
+      if (dashGeo) {
+        const dm = new THREE.Mesh(dashGeo, paintMat);
+        dm.receiveShadow = false; dm.frustumCulled = false;
+        group.add(dm);
+      }
+    }
+    ri++;
+  }
+
+  /* ---------- 运动场地：高分辨率局部贴图（跑道 / 球场） ---------- */
+  buildZiboSportsOverlays(group);
+}
+
+function buildZiboSportsOverlays(group) {
+  const addOverlay = (cx, cz, w, d, ppm, drawFn) => {
+    const c = document.createElement('canvas');
+    c.width = Math.round(w * ppm); c.height = Math.round(d * ppm);
+    const x = c.getContext('2d');
+    x.setTransform(ppm, 0, 0, ppm, (w / 2 - cx) * ppm, (d / 2 - cz) * ppm);
+    drawFn(x);
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = MAX_ANISO; tex.minFilter = THREE.LinearMipmapLinearFilter; tex.magFilter = THREE.LinearFilter;
+    const mat = new THREE.MeshStandardMaterial({
+      map: tex, transparent: true, roughness: 0.93, metalness: 0, depthWrite: false,
+      side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2
+    });
+    const geo = new THREE.PlaneGeometry(w, d); geo.rotateX(-Math.PI / 2);
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.set(cx, 0.016, cz);
+    mesh.receiveShadow = true; mesh.castShadow = false; mesh.renderOrder = 1;
+    group.add(mesh);
+  };
+  // 第一运动场（东）
+  addOverlay(360, -188, 84, 128, 14, x => drawTrack(x, 360, -188, 38, 60));
+  // 第二运动场（西北）
+  addOverlay(-424, -60, 64, 104, 14, x => drawTrack(x, -424, -60, 28, 48));
+  // 第三运动场东侧球类区
+  addOverlay(-375.5, -60, 43, 100, 16, x => {
+    for (let row = 0; row < 4; row++) {
+      for (let col = 0; col < 2; col++) {
+        drawCourt(x, -386 + col * 21, -96 + row * 24, 14, 20, 0, col === 0 ? '#4f8b8a' : '#b0614e', row % 2 ? 'basket' : 'volley');
+      }
+    }
+  });
+  // 西南球类区（两片）
+  addOverlay(-336, 137.25, 24, 100, 16, x => {
+    for (let i = 0; i < 4; i++) drawCourt(x, -336, 102 + i * 23.5, 16, 21, 0, i % 2 ? '#b05f4d' : '#4f8b8a', 'basket');
+  });
+  addOverlay(-340, 234.5, 50, 98, 16, x => {
+    for (let row = 0; row < 4; row++) {
+      for (let col = 0; col < 2; col++) drawCourt(x, -352 + col * 24, 200 + row * 23, 17, 20.5, 0, col === 0 ? '#558c6c' : '#4f8a89', 'basket');
+    }
+  });
 }
 
 /* ===== 02b_zibo_buildings.js ===== */
@@ -3300,43 +3799,57 @@ function buildZiboNorthGate(group) {
    双向六车道 + 中央绿化带 + 两侧人行道、行道树、路灯、公交站、校门斑马线
    ========================================================================== */
 function makeAvenueAsphaltTexture() {
-  const c = document.createElement('canvas'); c.width = 512; c.height = 256;
+  const c = document.createElement('canvas'); c.width = 1024; c.height = 512;
   const x = c.getContext('2d');
   const rnd = seeded(43117);
-  x.fillStyle = '#565c60'; x.fillRect(0, 0, 512, 256);
-  for (let i = 0; i < 1400; i++) {
-    const v = rnd();
-    x.fillStyle = v > 0.5 ? `rgba(255,255,255,${0.02 + rnd() * 0.045})` : `rgba(0,0,0,${0.03 + rnd() * 0.06})`;
-    const s = 1 + rnd() * 2.8;
-    x.fillRect(rnd() * 512, rnd() * 256, s, s);
+  x.fillStyle = '#565c60'; x.fillRect(0, 0, 1024, 512);
+  // 大块磨损明暗
+  for (let i = 0; i < 36; i++) {
+    const bx = rnd() * 1024, by = rnd() * 512, br = 40 + rnd() * 110;
+    const g = x.createRadialGradient(bx, by, 0, bx, by, br);
+    g.addColorStop(0, rnd() > 0.5 ? 'rgba(190,198,200,.045)' : 'rgba(16,20,22,.07)');
+    g.addColorStop(1, 'rgba(20,24,26,0)');
+    x.fillStyle = g; x.beginPath(); x.arc(bx, by, br, 0, TAU); x.fill();
+  }
+  // 骨料颗粒
+  for (let i = 0; i < 5200; i++) {
+    const v = 70 + Math.round(rnd() * 86);
+    x.fillStyle = `rgba(${v},${v + 4},${v + 6},${0.08 + rnd() * 0.13})`;
+    const s = 0.9 + rnd() * 2.4;
+    x.fillRect(rnd() * 1024, rnd() * 512, s, s);
   }
   // 车轮磨耗的纵向淡痕
-  for (const zz of [58, 96, 164, 200]) {
-    const g = x.createLinearGradient(0, zz - 15, 0, zz + 15);
-    g.addColorStop(0, 'rgba(20,24,26,0)'); g.addColorStop(0.5, 'rgba(20,24,26,.14)'); g.addColorStop(1, 'rgba(20,24,26,0)');
-    x.fillStyle = g; x.fillRect(0, zz - 15, 512, 30);
+  for (const zz of [116, 192, 328, 400]) {
+    const g = x.createLinearGradient(0, zz - 34, 0, zz + 34);
+    g.addColorStop(0, 'rgba(20,24,26,0)'); g.addColorStop(0.5, 'rgba(20,24,26,.12)'); g.addColorStop(1, 'rgba(20,24,26,0)');
+    x.fillStyle = g; x.fillRect(0, zz - 34, 1024, 68);
   }
   const t = canvasTexture(c, true);
-  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(32, 1);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(24, 1);
   return t;
 }
 
 function makeAvenueSidewalkTexture(rx = 150, ry = 1.6) {
-  const c = document.createElement('canvas'); c.width = 256; c.height = 256;
+  const c = document.createElement('canvas'); c.width = 512; c.height = 512;
   const x = c.getContext('2d');
   const rnd = seeded(88423);
-  x.fillStyle = '#d6d1c4'; x.fillRect(0, 0, 256, 256);
-  const cols = 4, rows = 4, sw = 256 / cols, sh = 256 / rows;
+  x.fillStyle = '#d6d1c4'; x.fillRect(0, 0, 512, 512);
+  const cols = 4, rows = 4, sw = 512 / cols, sh = 512 / rows;
   for (let r = 0; r < rows; r++) {
     for (let k = 0; k < cols; k++) {
       const v = Math.round((rnd() - 0.5) * 13);
       x.fillStyle = `rgb(${214 + v}, ${209 + v}, ${196 + Math.round(v * 0.85)})`;
       x.fillRect(k * sw + ((r % 2) ? sw * 0.5 : 0), r * sh, sw, sh);
       if (r % 2) { x.fillRect(k * sw - sw * 0.5, r * sh, sw * 0.5, sh); }
+      // 石板细颗粒
+      for (let s = 0; s < 44; s++) {
+        x.fillStyle = rnd() < 0.5 ? 'rgba(96,90,80,.1)' : 'rgba(255,252,244,.18)';
+        x.fillRect(k * sw + rnd() * sw, r * sh + rnd() * sh, 1.4, 1.4);
+      }
     }
   }
-  x.strokeStyle = 'rgba(84, 80, 70, 0.24)'; x.lineWidth = 1.3;
-  for (let r = 0; r <= rows; r++) { x.beginPath(); x.moveTo(0, r * sh); x.lineTo(256, r * sh); x.stroke(); }
+  x.strokeStyle = 'rgba(84, 80, 70, 0.28)'; x.lineWidth = 2.2;
+  for (let r = 0; r <= rows; r++) { x.beginPath(); x.moveTo(0, r * sh); x.lineTo(512, r * sh); x.stroke(); }
   for (let r = 0; r < rows; r++) {
     const off = (r % 2) ? sw * 0.5 : 0;
     for (let k = 0; k <= cols; k++) {
@@ -3852,8 +4365,10 @@ function buildZiboWater(group) {
 /* ------------------------------ 励耕山 · 行知亭 ------------------------------ */
 function buildZiboHill(group) {
   const { x: hx, z: hz, r, h } = ZIBO_HILL;
-  const domeGeo = new THREE.SphereGeometry(r, 40, 16, 0, TAU, 0, Math.PI / 2);
-  const dome = new THREE.Mesh(domeGeo, new THREE.MeshStandardMaterial({ color: '#7fa95c', roughness: 1 }));
+  const domeGeo = new THREE.SphereGeometry(r, 48, 20, 0, TAU, 0, Math.PI / 2);
+  const domeUv = domeGeo.attributes.uv;
+  for (let i = 0; i < domeUv.count; i++) domeUv.setXY(i, domeUv.getX(i) * 22, domeUv.getY(i) * 5);
+  const dome = new THREE.Mesh(domeGeo, new THREE.MeshStandardMaterial({ map: getZiboGroundTiles().grass, roughness: 1 }));
   dome.scale.set(1, h / r, 1);
   dome.position.set(hx, 0, hz);
   dome.castShadow = true; dome.receiveShadow = true;
